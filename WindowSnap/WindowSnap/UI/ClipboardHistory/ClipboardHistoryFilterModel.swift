@@ -44,7 +44,40 @@ struct ClipboardHistoryFilterModel {
         return pinned + unpinned
     }
 
-    static func buildDisplayItems(from filteredHistory: [ClipboardHistoryItem]) -> [ClipboardHistorySectionItem] {
+    /// Time buckets for unpinned items, newest first.
+    enum TimeBucket: CaseIterable {
+        case today
+        case yesterday
+        case thisWeek
+        case earlier
+
+        var title: String {
+            switch self {
+            case .today: return "Today"
+            case .yesterday: return "Yesterday"
+            case .thisWeek: return "This Week"
+            case .earlier: return "Earlier"
+            }
+        }
+
+        static func bucket(for date: Date, now: Date, calendar: Calendar) -> TimeBucket {
+            if calendar.isDate(date, inSameDayAs: now) { return .today }
+            if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+               calendar.isDate(date, inSameDayAs: yesterday) {
+                return .yesterday
+            }
+            if let weekAgo = calendar.date(byAdding: .day, value: -7, to: now), date >= weekAgo {
+                return .thisWeek
+            }
+            return .earlier
+        }
+    }
+
+    static func buildDisplayItems(
+        from filteredHistory: [ClipboardHistoryItem],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [ClipboardHistorySectionItem] {
         let pinned = filteredHistory.filter(\.isPinned)
         let unpinned = filteredHistory.filter { !$0.isPinned }
         var items: [ClipboardHistorySectionItem] = []
@@ -53,9 +86,16 @@ struct ClipboardHistoryFilterModel {
             items.append(.header("Pinned"))
             items.append(contentsOf: pinned.map { .item($0) })
         }
-        if !unpinned.isEmpty {
-            items.append(.header("Recent"))
-            items.append(contentsOf: unpinned.map { .item($0) })
+
+        var grouped: [TimeBucket: [ClipboardHistoryItem]] = [:]
+        for item in unpinned {
+            let bucket = TimeBucket.bucket(for: item.timestamp, now: now, calendar: calendar)
+            grouped[bucket, default: []].append(item)
+        }
+        for bucket in TimeBucket.allCases {
+            guard let bucketItems = grouped[bucket], !bucketItems.isEmpty else { continue }
+            items.append(.header(bucket.title))
+            items.append(contentsOf: bucketItems.map { .item($0) })
         }
 
         return items

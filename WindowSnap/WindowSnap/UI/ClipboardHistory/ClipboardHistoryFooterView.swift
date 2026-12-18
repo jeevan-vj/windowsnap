@@ -52,9 +52,9 @@ final class ClipboardHistoryFooterView: NSView {
     func updateShortcutHints() {
         let hints = [
             "\u{21A9} Paste",
-            "\u{2318}\u{232B} Delete",
+            "\u{2423} Preview",
             "\u{2318}P Pin",
-            "\u{2318}C Copy",
+            "\u{2318}\u{232B} Delete",
             "esc Close",
         ]
         shortcutHintsLabel.stringValue = hints.joined(separator: " \u{00B7} ")

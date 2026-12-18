@@ -36,7 +36,9 @@ class ClipboardManager: NSObject {
     
     private let pasteboard = NSPasteboard.general
     private var history: [ClipboardHistoryItem] = []
-    private var lastChangeCount: Int = 0
+    /// Last pasteboard change count we have seen. Confined to the main thread,
+    /// since `NSPasteboard` is only safe to touch from the main thread.
+    private var lastObservedChangeCount: Int = 0
     private var monitoringTimer: DispatchSourceTimer?
     private let store: ClipboardHistoryStore
     private let userDefaults: UserDefaults
@@ -72,13 +74,13 @@ class ClipboardManager: NSObject {
         self.userDefaults = userDefaults
         self.notificationCenter = notificationCenter
         super.init()
-        lastChangeCount = pasteboard.changeCount
+        lastObservedChangeCount = pasteboard.changeCount
         loadHistoryFromDisk()
     }
 
     deinit {
         stopMonitoring()
-        print("📋 ClipboardManager deallocated")
+        AppLog.clipboard.debug("ClipboardManager deallocated")
     }
 
     // MARK: - Public Interface
@@ -95,13 +97,13 @@ class ClipboardManager: NSObject {
         timer.resume()
 
         monitoringTimer = timer
-        print("📋 Clipboard monitoring started")
+        AppLog.clipboard.debug("Clipboard monitoring started")
     }
 
     func stopMonitoring() {
         monitoringTimer?.cancel()
         monitoringTimer = nil
-        print("📋 Clipboard monitoring stopped")
+        AppLog.clipboard.debug("Clipboard monitoring stopped")
     }
     
     func getHistory() -> [ClipboardHistoryItem] {
@@ -109,7 +111,8 @@ class ClipboardManager: NSObject {
             let retained = applyingRetentionIfAllowed(to: history)
             if retained.count != history.count {
                 history = retained
-                saveHistoryToDisk()
+                // Schedule the write instead of blocking the caller (often the main thread).
+                debouncedSaveHistoryToDisk()
             }
             return Self.sortHistory(history)
         }
@@ -167,7 +170,7 @@ class ClipboardManager: NSObject {
             do {
                 try store.clear()
             } catch {
-                print("Clipboard history could not be cleared: \(error.localizedDescription)")
+                AppLog.clipboard.error("Clipboard history could not be cleared: \(error.localizedDescription, privacy: .public)")
             }
         }
         postNotification(name: .clipboardHistoryDidClear)
@@ -179,7 +182,7 @@ class ClipboardManager: NSObject {
             guard let self = self else { return }
             self.history.removeAll { $0.id == id }
             self.debouncedSaveHistoryToDisk()
-            print("📋 Deleted item from clipboard history")
+            AppLog.clipboard.debug("Deleted item from clipboard history")
             self.postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id])
         }
     }
@@ -219,12 +222,11 @@ class ClipboardManager: NSObject {
             }
         }
         
-        let updatedChangeCount = pasteboard.changeCount
-        processingQueue.async { [weak self] in
-            self?.lastChangeCount = updatedChangeCount
-        }
+        // Record our own write synchronously so the monitor does not re-capture it.
+        // copyToClipboard is always invoked from the main thread (UI driven).
+        lastObservedChangeCount = pasteboard.changeCount
 
-        print("📋 Copied \(ClipboardLogMetadata.summary(for: item))")
+        AppLog.clipboard.debug("Copied \(ClipboardLogMetadata.summary(for: item), privacy: .public)")
     }
     
     // MARK: - Pin Management
@@ -234,22 +236,9 @@ class ClipboardManager: NSObject {
             guard let index = history.firstIndex(where: { $0.id == id }) else {
                 return false
             }
-            
-            let item = history[index]
-            let updatedItem = ClipboardHistoryItem(
-                id: item.id,
-                content: item.content,
-                type: item.type,
-                timestamp: item.timestamp,
-                preview: item.preview,
-                thumbnail: item.thumbnail,
-                imageWidth: item.imageWidth,
-                imageHeight: item.imageHeight,
-                isPinned: true
-            )
-            history[index] = updatedItem
+            history[index] = history[index].withPinState(true)
             debouncedSaveHistoryToDisk()
-            print("📌 Pinned clipboard item")
+            AppLog.clipboard.debug("Pinned clipboard item")
             return true
         }
         if didPin { postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id]) }
@@ -261,22 +250,9 @@ class ClipboardManager: NSObject {
             guard let index = history.firstIndex(where: { $0.id == id }) else {
                 return false
             }
-            
-            let item = history[index]
-            let updatedItem = ClipboardHistoryItem(
-                id: item.id,
-                content: item.content,
-                type: item.type,
-                timestamp: item.timestamp,
-                preview: item.preview,
-                thumbnail: item.thumbnail,
-                imageWidth: item.imageWidth,
-                imageHeight: item.imageHeight,
-                isPinned: false
-            )
-            history[index] = updatedItem
+            history[index] = history[index].withPinState(false)
             debouncedSaveHistoryToDisk()
-            print("📌 Unpinned clipboard item")
+            AppLog.clipboard.debug("Unpinned clipboard item")
             return true
         }
         if didUnpin { postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id]) }
@@ -288,117 +264,137 @@ class ClipboardManager: NSObject {
             guard let index = history.firstIndex(where: { $0.id == id }) else {
                 return (false, false)
             }
-            
-            let item = history[index]
-            let newPinState = !item.isPinned
-            let updatedItem = ClipboardHistoryItem(
-                id: item.id,
-                content: item.content,
-                type: item.type,
-                timestamp: item.timestamp,
-                preview: item.preview,
-                thumbnail: item.thumbnail,
-                imageWidth: item.imageWidth,
-                imageHeight: item.imageHeight,
-                isPinned: newPinState
-            )
-            history[index] = updatedItem
+            let newPinState = !history[index].isPinned
+            history[index] = history[index].withPinState(newPinState)
             debouncedSaveHistoryToDisk()
-            print("📌 \(newPinState ? "Pinned" : "Unpinned") clipboard item")
+            AppLog.clipboard.debug("\(newPinState ? "Pinned" : "Unpinned", privacy: .public) clipboard item")
             return (true, newPinState)
         }
         if result.found { postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id]) }
         return result.state
     }
-    
-    // MARK: - Private Methods
-    
-    private func checkForClipboardChanges() {
-        let currentChangeCount = pasteboard.changeCount
+
+    // MARK: - URL Metadata
+
+    /// Applies a page title and favicon fetched for a `.url` item, then persists and notifies.
+    func updateURLMetadata(id: UUID, title: String?, faviconData: String?) {
+        guard title != nil || faviconData != nil else { return }
         processingQueue.async { [weak self] in
-            guard let self, currentChangeCount != self.lastChangeCount else { return }
-            self.lastChangeCount = currentChangeCount
-            self.processClipboardContent()
+            guard let self,
+                  let index = self.history.firstIndex(where: { $0.id == id }) else { return }
+            let current = self.history[index]
+            // Skip the write when nothing actually changes.
+            let newTitle = title ?? current.urlTitle
+            let newFavicon = faviconData ?? current.faviconData
+            guard newTitle != current.urlTitle || newFavicon != current.faviconData else { return }
+            self.history[index] = current.withURLMetadata(title: title, faviconData: faviconData)
+            self.debouncedSaveHistoryToDisk()
+            self.postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id])
         }
     }
     
-    private func processClipboardContent() {
+    // MARK: - Private Methods
+    
+    /// Called from the monitoring timer queue. `NSPasteboard` must only be read on
+    /// the main thread, so hop there before touching it.
+    private func checkForClipboardChanges() {
+        DispatchQueue.main.async { [weak self] in
+            self?.captureClipboardIfChanged()
+        }
+    }
+
+    /// Reads the pasteboard on the main thread, builds a history item, then hands
+    /// the history mutation to the serial processing queue.
+    private func captureClipboardIfChanged() {
+        let currentChangeCount = pasteboard.changeCount
+        guard currentChangeCount != lastObservedChangeCount else { return }
+        lastObservedChangeCount = currentChangeCount
+
         guard !isMonitoringPaused,
               ClipboardHistoryPrivacyPolicy.shouldCapture(types: pasteboard.types ?? []) else {
             return
         }
 
-        // Check for different data types in order of priority
-        
-        // 1. Check for files/URLs first
+        guard let item = buildItemFromPasteboard() else { return }
+        processingQueue.async { [weak self] in
+            self?.addToHistory(item)
+        }
+    }
+
+    /// Extracts the highest-priority representation currently on the pasteboard.
+    /// Must run on the main thread (reads `NSPasteboard` / `NSImage`).
+    private func buildItemFromPasteboard() -> ClipboardHistoryItem? {
+        // Capture the frontmost app now: WindowSnap runs as an accessory, so the
+        // app the content was copied from is still frontmost at capture time.
+        let source = currentSourceApp()
+
+        // 1. Files / URLs first
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self]) as? [NSURL],
            let url = urls.first {
             let urlString = url.absoluteString ?? ""
-            let item: ClipboardHistoryItem
-            
-            if url.isFileURL {
-                item = ClipboardHistoryItem(content: urlString, type: .file)
-            } else {
-                item = ClipboardHistoryItem(content: urlString, type: .url)
-            }
-            
-            addToHistory(item)
-            return
+            return url.isFileURL
+                ? ClipboardHistoryItem(content: urlString, type: .file,
+                                       sourceBundleIdentifier: source.bundleID, sourceAppName: source.name)
+                : ClipboardHistoryItem(content: urlString, type: .url,
+                                       sourceBundleIdentifier: source.bundleID, sourceAppName: source.name)
         }
-        
-        // 2. Check for images
+
+        // 2. Images
         if let images = pasteboard.readObjects(forClasses: [NSImage.self]) as? [NSImage],
            let image = images.first,
            let compressedData = compressAndResizeImage(image) {
             let base64String = compressedData.base64EncodedString()
 
-            // Check if base64 string exceeds max size
-            if base64String.utf8.count > maxImageSize * 2 { // base64 is ~1.37x larger
-                print("⚠️ Image too large after base64 encoding, skipping")
-                return
+            // base64 is ~1.37x larger than the raw bytes
+            if base64String.utf8.count > maxImageSize * 2 {
+                AppLog.clipboard.info("Image too large after base64 encoding, skipping")
+                return nil
             }
 
-            // Generate thumbnail for display
             let thumbnail = generateThumbnail(from: image)
             let dims = pixelDimensions(of: image)
-
-            let item = ClipboardHistoryItem(
+            return ClipboardHistoryItem(
                 content: base64String,
                 type: .image,
                 thumbnail: thumbnail,
                 imageWidth: dims?.width,
-                imageHeight: dims?.height
+                imageHeight: dims?.height,
+                sourceBundleIdentifier: source.bundleID,
+                sourceAppName: source.name
             )
-            addToHistory(item)
-            return
-        }
-        
-        // 3. Check for rich text
-        if let rtfData = pasteboard.data(forType: .rtf),
-           let rtfString = String(data: rtfData, encoding: .utf8) {
-            // Check size limit
-            if rtfString.utf8.count > maxTextSize {
-                print("⚠️ Rich text content too large (\(rtfString.utf8.count) bytes), skipping")
-                return
-            }
-            let item = ClipboardHistoryItem(content: rtfString, type: .richText)
-            addToHistory(item)
-            return
         }
 
-        // 4. Check for plain text (most common)
-        if let string = pasteboard.string(forType: .string), !string.isEmpty {
-            // Check size limit
-            if string.utf8.count > maxTextSize {
-                print("⚠️ Text content too large (\(string.utf8.count) bytes), skipping")
-                return
+        // 3. Rich text
+        if let rtfData = pasteboard.data(forType: .rtf),
+           let rtfString = String(data: rtfData, encoding: .utf8) {
+            if rtfString.utf8.count > maxTextSize {
+                AppLog.clipboard.info("Rich text content too large (\(rtfString.utf8.count) bytes), skipping")
+                return nil
             }
-            // Determine if it's a URL or regular text
-            let type: ClipboardItemType = isValidURL(string) ? .url : .text
-            let item = ClipboardHistoryItem(content: string, type: type)
-            addToHistory(item)
-            return
+            return ClipboardHistoryItem(content: rtfString, type: .richText,
+                                        sourceBundleIdentifier: source.bundleID, sourceAppName: source.name)
         }
+
+        // 4. Plain text (most common)
+        if let string = pasteboard.string(forType: .string), !string.isEmpty {
+            if string.utf8.count > maxTextSize {
+                AppLog.clipboard.info("Text content too large (\(string.utf8.count) bytes), skipping")
+                return nil
+            }
+            let type: ClipboardItemType = isValidURL(string) ? .url : .text
+            return ClipboardHistoryItem(content: string, type: type,
+                                        sourceBundleIdentifier: source.bundleID, sourceAppName: source.name)
+        }
+
+        return nil
+    }
+
+    /// Bundle id and localized name of the app that is currently frontmost.
+    private func currentSourceApp() -> (bundleID: String?, name: String?) {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return (nil, nil) }
+        // Never attribute a copy to WindowSnap itself.
+        if app.bundleIdentifier == Bundle.main.bundleIdentifier { return (nil, nil) }
+        return (app.bundleIdentifier, app.localizedName)
     }
     
     private func addToHistory(_ newItem: ClipboardHistoryItem) {
@@ -432,17 +428,7 @@ class ClipboardManager: NSObject {
         let itemToAdd: ClipboardHistoryItem
         if shouldPreservePinState {
             // Preserve pin state but update timestamp to now (so it appears at top of pinned items)
-            itemToAdd = ClipboardHistoryItem(
-                id: newItem.id,
-                content: newItem.content,
-                type: newItem.type,
-                timestamp: Date(), // Update timestamp to now
-                preview: newItem.preview,
-                thumbnail: newItem.thumbnail,
-                imageWidth: newItem.imageWidth,
-                imageHeight: newItem.imageHeight,
-                isPinned: true
-            )
+            itemToAdd = newItem.withPinState(true, timestamp: Date())
         } else {
             itemToAdd = newItem
         }
@@ -459,15 +445,36 @@ class ClipboardManager: NSObject {
         // Use debounced save to avoid excessive disk writes
         debouncedSaveHistoryToDisk()
 
-        print("📋 Added \(ClipboardLogMetadata.summary(for: itemToAdd)) to clipboard history")
+        AppLog.clipboard.debug("Added \(ClipboardLogMetadata.summary(for: itemToAdd), privacy: .public) to clipboard history")
         postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": itemToAdd.id])
+
+        // Resolve URL title + favicon off the main thread; the result updates the item in place.
+        if itemToAdd.type == .url, itemToAdd.urlTitle == nil {
+            enrichURLMetadata(for: itemToAdd)
+        }
+    }
+
+    /// Fetches page title and favicon for a `.url` item and stores the result.
+    private func enrichURLMetadata(for item: ClipboardHistoryItem) {
+        guard let url = URL(string: item.content) else { return }
+        let id = item.id
+        Task { [weak self] in
+            guard let metadata = await URLMetadataService.shared.metadata(for: url) else { return }
+            self?.updateURLMetadata(id: id, title: metadata.title, faviconData: metadata.faviconBase64)
+        }
     }
     
     private func isValidURL(_ string: String) -> Bool {
-        if let url = URL(string: string) {
-            return url.scheme != nil && (url.scheme == "http" || url.scheme == "https" || url.scheme == "ftp")
+        // Reject multi-word text and scheme-only strings like "http://".
+        guard !string.contains(where: { $0.isWhitespace || $0.isNewline }),
+              let url = URL(string: string),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" || scheme == "ftp",
+              let host = url.host,
+              !host.isEmpty else {
+            return false
         }
-        return false
+        return true
     }
 
     // MARK: - Image Processing
@@ -564,7 +571,7 @@ class ClipboardManager: NSObject {
             }
         }
 
-        print("⚠️ Image too large even after compression, skipping")
+        AppLog.clipboard.info("Image too large even after compression, skipping")
         return nil
     }
 
@@ -595,7 +602,7 @@ class ClipboardManager: NSObject {
             }
         } catch {
             let clipboardError = ClipboardError.persistenceFailed(underlying: error)
-            print("❌ \(clipboardError.localizedDescription)")
+            AppLog.clipboard.error("\(clipboardError.localizedDescription, privacy: .public)")
         }
     }
     

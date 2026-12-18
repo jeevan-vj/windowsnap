@@ -68,13 +68,13 @@ final class ClipboardHistoryFilterModelTests: XCTestCase {
         XCTAssertEqual(filtered.first?.content, "https://example.com")
     }
 
-    func testBuildDisplayItemsCreatesPinnedAndRecentSections() {
-        let older = Date(timeIntervalSinceNow: -3600)
-        let newer = Date()
+    func testBuildDisplayItemsCreatesPinnedAndTodaySections() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let earlierToday = now.addingTimeInterval(-3600)
         let history = [
-            makeItem(content: "pinned", isPinned: true, timestamp: newer),
-            makeItem(content: "recent", isPinned: false, timestamp: newer),
-            makeItem(content: "older recent", isPinned: false, timestamp: older),
+            makeItem(content: "pinned", isPinned: true, timestamp: now),
+            makeItem(content: "recent", isPinned: false, timestamp: now),
+            makeItem(content: "older recent", isPinned: false, timestamp: earlierToday),
         ]
 
         let filtered = ClipboardHistoryFilterModel.filter(
@@ -82,7 +82,7 @@ final class ClipboardHistoryFilterModelTests: XCTestCase {
             searchText: "",
             activeTypeFilters: []
         )
-        let displayItems = ClipboardHistoryFilterModel.buildDisplayItems(from: filtered)
+        let displayItems = ClipboardHistoryFilterModel.buildDisplayItems(from: filtered, now: now)
 
         XCTAssertEqual(displayItems.count, 5)
         if case .header(let pinnedTitle) = displayItems[0] {
@@ -90,11 +90,36 @@ final class ClipboardHistoryFilterModelTests: XCTestCase {
         } else {
             XCTFail("Expected pinned header")
         }
-        if case .header(let recentTitle) = displayItems[2] {
-            XCTAssertEqual(recentTitle, "Recent")
+        if case .header(let todayTitle) = displayItems[2] {
+            XCTAssertEqual(todayTitle, "Today")
         } else {
-            XCTFail("Expected recent header")
+            XCTFail("Expected today header")
         }
+    }
+
+    func testBuildDisplayItemsGroupsByTimeBucket() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? .current
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let yesterday = now.addingTimeInterval(-24 * 3600)
+        let lastWeek = now.addingTimeInterval(-3 * 24 * 3600)
+        let longAgo = now.addingTimeInterval(-30 * 24 * 3600)
+        let history = [
+            makeItem(content: "today", isPinned: false, timestamp: now),
+            makeItem(content: "yesterday", isPinned: false, timestamp: yesterday),
+            makeItem(content: "week", isPinned: false, timestamp: lastWeek),
+            makeItem(content: "earlier", isPinned: false, timestamp: longAgo),
+        ]
+
+        let displayItems = ClipboardHistoryFilterModel.buildDisplayItems(
+            from: history, now: now, calendar: calendar
+        )
+
+        let headers = displayItems.compactMap { item -> String? in
+            if case .header(let title) = item { return title }
+            return nil
+        }
+        XCTAssertEqual(headers, ["Today", "Yesterday", "This Week", "Earlier"])
     }
 
     func testNextSelectableRowSkipsHeaders() {

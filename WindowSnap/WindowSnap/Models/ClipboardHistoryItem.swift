@@ -12,6 +12,14 @@ struct ClipboardHistoryItem: Codable {
     let imageWidth: Int?
     let imageHeight: Int?
     let isPinned: Bool
+    /// Bundle identifier of the app that was frontmost when the item was copied.
+    let sourceBundleIdentifier: String?
+    /// Localized name of the source app, captured so it survives even if the app is uninstalled.
+    let sourceAppName: String?
+    /// Page title fetched for `.url` items (resolved asynchronously after capture).
+    let urlTitle: String?
+    /// Base64 encoded favicon for `.url` items (resolved asynchronously after capture).
+    let faviconData: String?
 
     init(
         content: String,
@@ -19,7 +27,11 @@ struct ClipboardHistoryItem: Codable {
         thumbnail: String? = nil,
         imageWidth: Int? = nil,
         imageHeight: Int? = nil,
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        sourceBundleIdentifier: String? = nil,
+        sourceAppName: String? = nil,
+        urlTitle: String? = nil,
+        faviconData: String? = nil
     ) {
         self.id = UUID()
         self.content = content
@@ -30,6 +42,10 @@ struct ClipboardHistoryItem: Codable {
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
         self.isPinned = isPinned
+        self.sourceBundleIdentifier = sourceBundleIdentifier
+        self.sourceAppName = sourceAppName
+        self.urlTitle = urlTitle
+        self.faviconData = faviconData
     }
 
     init(from decoder: Decoder) throws {
@@ -43,10 +59,15 @@ struct ClipboardHistoryItem: Codable {
         imageWidth = try container.decodeIfPresent(Int.self, forKey: .imageWidth)
         imageHeight = try container.decodeIfPresent(Int.self, forKey: .imageHeight)
         isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        sourceBundleIdentifier = try container.decodeIfPresent(String.self, forKey: .sourceBundleIdentifier)
+        sourceAppName = try container.decodeIfPresent(String.self, forKey: .sourceAppName)
+        urlTitle = try container.decodeIfPresent(String.self, forKey: .urlTitle)
+        faviconData = try container.decodeIfPresent(String.self, forKey: .faviconData)
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, content, type, timestamp, preview, thumbnail, imageWidth, imageHeight, isPinned
+        case sourceBundleIdentifier, sourceAppName, urlTitle, faviconData
     }
 
     init(
@@ -58,7 +79,11 @@ struct ClipboardHistoryItem: Codable {
         thumbnail: String? = nil,
         imageWidth: Int? = nil,
         imageHeight: Int? = nil,
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        sourceBundleIdentifier: String? = nil,
+        sourceAppName: String? = nil,
+        urlTitle: String? = nil,
+        faviconData: String? = nil
     ) {
         self.id = id
         self.content = content
@@ -69,6 +94,48 @@ struct ClipboardHistoryItem: Codable {
         self.imageWidth = imageWidth
         self.imageHeight = imageHeight
         self.isPinned = isPinned
+        self.sourceBundleIdentifier = sourceBundleIdentifier
+        self.sourceAppName = sourceAppName
+        self.urlTitle = urlTitle
+        self.faviconData = faviconData
+    }
+
+    /// Returns a copy with an updated pin state, optionally refreshing the timestamp.
+    func withPinState(_ pinned: Bool, timestamp: Date? = nil) -> ClipboardHistoryItem {
+        ClipboardHistoryItem(
+            id: id,
+            content: content,
+            type: type,
+            timestamp: timestamp ?? self.timestamp,
+            preview: preview,
+            thumbnail: thumbnail,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            isPinned: pinned,
+            sourceBundleIdentifier: sourceBundleIdentifier,
+            sourceAppName: sourceAppName,
+            urlTitle: urlTitle,
+            faviconData: faviconData
+        )
+    }
+
+    /// Returns a copy enriched with resolved URL metadata.
+    func withURLMetadata(title: String?, faviconData: String?) -> ClipboardHistoryItem {
+        ClipboardHistoryItem(
+            id: id,
+            content: content,
+            type: type,
+            timestamp: timestamp,
+            preview: preview,
+            thumbnail: thumbnail,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            isPinned: isPinned,
+            sourceBundleIdentifier: sourceBundleIdentifier,
+            sourceAppName: sourceAppName,
+            urlTitle: title ?? urlTitle,
+            faviconData: faviconData ?? self.faviconData
+        )
     }
     
     static func makePreview(from content: String, type: ClipboardItemType) -> String {
@@ -107,6 +174,51 @@ struct ClipboardHistoryItem: Codable {
             
         case .file:
             return "[File: \(URL(string: content)?.lastPathComponent ?? content)]"
+        }
+    }
+}
+
+extension ClipboardHistoryItem {
+    /// Plain-text representation used for counting words and characters.
+    private var plainText: String {
+        if type == .richText,
+           let data = content.data(using: .utf8),
+           let attributed = try? NSAttributedString(
+            data: data,
+            options: [.documentType: NSAttributedString.DocumentType.rtf],
+            documentAttributes: nil
+           ) {
+            return attributed.string
+        }
+        return content
+    }
+
+    /// Host component of a `.url` item's address, e.g. `github.com`.
+    var domain: String? {
+        guard type == .url, let host = URL(string: content)?.host else { return nil }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+
+    /// Short right-aligned metadata tag shown on the row (dimensions, size, word count…).
+    var metadataTag: String? {
+        switch type {
+        case .image:
+            if let width = imageWidth, let height = imageHeight {
+                return "\(width) \u{00D7} \(height)"
+            }
+            return nil
+        case .file:
+            let ext = URL(string: content)?.pathExtension ?? ""
+            return ext.isEmpty ? nil : ext.uppercased()
+        case .text, .url, .richText:
+            let text = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            let words = text.split { $0.isWhitespace || $0.isNewline }.count
+            if words >= 5 {
+                return "\(words) words"
+            }
+            let count = text.count
+            return "\(count) char\(count == 1 ? "" : "s")"
         }
     }
 }

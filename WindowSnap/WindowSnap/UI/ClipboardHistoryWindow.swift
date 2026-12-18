@@ -35,7 +35,7 @@ private final class ClipboardHistoryEffectView: NSVisualEffectView {
 class ClipboardHistoryWindow: NSWindow {
     private var tableView: NSTableView!
     private var scrollView: NSScrollView!
-    private var emptyLabel: NSTextField!
+    private var emptyStateView: NSView!
     private var visualEffectView: ClipboardHistoryEffectView!
     private var searchBar: ClipboardHistorySearchBar!
     private var filterBar: ClipboardHistoryFilterBar!
@@ -190,19 +190,13 @@ class ClipboardHistoryWindow: NSWindow {
         scrollView.documentView = tableView
         contentView.addSubview(scrollView)
 
-        emptyLabel = NSTextField(labelWithString: "No clipboard history\n\nCopy something to get started")
-        emptyLabel.alignment = .center
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.font = NSFont.systemFont(ofSize: 14, weight: .medium)
-        emptyLabel.maximumNumberOfLines = 0
-        emptyLabel.lineBreakMode = .byWordWrapping
-        emptyLabel.wantsLayer = true
-        contentView.addSubview(emptyLabel)
+        emptyStateView = makeEmptyStateView()
+        contentView.addSubview(emptyStateView)
 
         footerView = ClipboardHistoryFooterView()
         contentView.addSubview(footerView)
 
-        for view in [searchBar, filterBar, scrollView, emptyLabel, footerView] as [NSView] {
+        for view in [searchBar, filterBar, scrollView, emptyStateView, footerView] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
         }
 
@@ -226,11 +220,73 @@ class ClipboardHistoryWindow: NSWindow {
             footerView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -ClipboardHistoryTheme.footerBottomInset),
             footerView.heightAnchor.constraint(equalToConstant: ClipboardHistoryTheme.footerHeight),
 
-            emptyLabel.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            emptyStateView.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
+            emptyStateView.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
+            emptyStateView.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: 32),
+            emptyStateView.trailingAnchor.constraint(lessThanOrEqualTo: contentView.trailingAnchor, constant: -32),
         ])
 
         DispatchQueue.main.async { self.updateColumnWidth() }
+    }
+
+    /// Builds the illustrated empty state shown when no clipboard items exist.
+    private func makeEmptyStateView() -> NSView {
+        let container = NSView()
+        container.wantsLayer = true
+
+        let iconView = NSImageView()
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 46, weight: .regular)
+        if let image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig) {
+            iconView.image = image
+        }
+        iconView.contentTintColor = .tertiaryLabelColor
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        let titleLabel = NSTextField(labelWithString: "Your clipboard is empty")
+        titleLabel.alignment = .center
+        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let hint = NSMutableAttributedString(
+            string: "Copy anything, then press ",
+            attributes: [.foregroundColor: NSColor.tertiaryLabelColor,
+                         .font: NSFont.systemFont(ofSize: 12, weight: .regular)]
+        )
+        hint.append(NSAttributedString(
+            string: "\u{21E7}\u{2318}V",
+            attributes: [.foregroundColor: NSColor.secondaryLabelColor,
+                         .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)]
+        ))
+        hint.append(NSAttributedString(
+            string: " to bring it back",
+            attributes: [.foregroundColor: NSColor.tertiaryLabelColor,
+                         .font: NSFont.systemFont(ofSize: 12, weight: .regular)]
+        ))
+        let hintLabel = NSTextField(labelWithAttributedString: hint)
+        hintLabel.alignment = .center
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        container.addSubview(iconView)
+        container.addSubview(titleLabel)
+        container.addSubview(hintLabel)
+
+        NSLayoutConstraint.activate([
+            iconView.topAnchor.constraint(equalTo: container.topAnchor),
+            iconView.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+
+            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 16),
+            titleLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            titleLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+
+            hintLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            hintLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            hintLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            hintLabel.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        return container
     }
 
     func showWindow() {
@@ -356,13 +412,17 @@ class ClipboardHistoryWindow: NSWindow {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : ClipboardHistoryTheme.animationNormal
             ctx.allowsImplicitAnimation = true
-            emptyLabel.alphaValue = hasItems ? 0 : 1
-            emptyLabel.isHidden = hasItems
+            emptyStateView.alphaValue = hasItems ? 0 : 1
+            emptyStateView.isHidden = hasItems
         }
 
         tableView.isHidden = !hasItems
         scrollView.isHidden = !hasItems
         searchBar.setClearButtonEnabled(!history.isEmpty)
+
+        var counts: [ClipboardItemType: Int] = [:]
+        for item in history { counts[item.type, default: 0] += 1 }
+        filterBar.updateCounts(counts)
 
         let isFiltering = ClipboardHistoryFilterModel.isFiltering(
             searchText: searchBar.searchField.stringValue,
@@ -392,10 +452,9 @@ class ClipboardHistoryWindow: NSWindow {
     }
 
     func deleteItemById(id: UUID) {
+        // deleteItem posts .clipboardHistoryDidChange once the removal completes,
+        // which triggers handleHistoryChanged -> loadHistory. No fixed delay needed.
         ClipboardManager.shared.deleteItem(id: id)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.loadHistory()
-        }
     }
 
     func togglePinStateForItem(id: UUID) {
