@@ -473,8 +473,11 @@ class WindowManager {
         AppLog.windowManagement.debug("Converted to AX position \(String(describing: accessibilityPosition), privacy: .public)")
         
         var mutablePosition = accessibilityPosition
-        let positionValue = AXValueCreate(AXValueType.cgPoint, &mutablePosition)
-        let result = AXUIElementSetAttributeValue(axElement, kAXPositionAttribute as CFString, positionValue!)
+        guard let positionValue = AXValueCreate(AXValueType.cgPoint, &mutablePosition) else {
+            AppLog.accessibility.error("Failed to create AX position value for \(window.windowTitle, privacy: .private)")
+            return
+        }
+        let result = AXUIElementSetAttributeValue(axElement, kAXPositionAttribute as CFString, positionValue)
         
         if result != .success {
             AppLog.accessibility.error("Failed to move \(window.windowTitle, privacy: .private) to \(String(describing: accessibilityPosition), privacy: .public), AX result \(result.rawValue)")
@@ -484,9 +487,9 @@ class WindowManager {
             // Verify the actual position after moving
             var newPosition: CFTypeRef?
             AXUIElementCopyAttributeValue(axElement, kAXPositionAttribute as CFString, &newPosition)
-            if let pos = newPosition {
+            if let pos = newPosition, CFGetTypeID(pos) == AXValueGetTypeID() {
                 var actualPoint = CGPoint.zero
-                AXValueGetValue(pos as! AXValue, AXValueType.cgPoint, &actualPoint)
+                AXValueGetValue(unsafeBitCast(pos, to: AXValue.self), AXValueType.cgPoint, &actualPoint)
                 
                 // Convert back to NSScreen coordinates for comparison
                 let actualNSScreenPosition = CoordinateConverter.convertFromAccessibilityCoordinates(actualPoint, on: targetScreen)
