@@ -9,6 +9,7 @@ final class ClipboardHistoryFilterBar: NSView {
 
     private let stackView = NSStackView()
     private var chipButtons: [ClipboardItemType: NSButton] = [:]
+    private var typeCounts: [ClipboardItemType: Int] = [:]
     private(set) var activeTypeFilters: Set<ClipboardItemType> = []
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -31,6 +32,7 @@ final class ClipboardHistoryFilterBar: NSView {
         stackView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stackView)
 
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 9.5, weight: .semibold)
         for (index, itemType) in ClipboardItemType.allCases.enumerated() {
             let chip = NSButton()
             chip.bezelStyle = .texturedRounded
@@ -39,6 +41,12 @@ final class ClipboardHistoryFilterBar: NSView {
             chip.title = itemType.displayName
             chip.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
             chip.contentTintColor = .secondaryLabelColor
+            chip.imagePosition = .imageLeading
+            chip.imageHugsTitle = true
+            if let image = NSImage(systemSymbolName: itemType.icon, accessibilityDescription: itemType.displayName)?
+                .withSymbolConfiguration(symbolConfig) {
+                chip.image = image
+            }
             chip.tag = index
             chip.target = self
             chip.action = #selector(chipClicked(_:))
@@ -46,6 +54,9 @@ final class ClipboardHistoryFilterBar: NSView {
             chip.setAccessibilityLabel("Filter by \(itemType.displayName)")
             chip.translatesAutoresizingMaskIntoConstraints = false
             chip.heightAnchor.constraint(equalToConstant: 22).isActive = true
+            if let cell = chip.cell as? NSButtonCell {
+                cell.imageDimsWhenDisabled = false
+            }
             chipButtons[itemType] = chip
             stackView.addArrangedSubview(chip)
         }
@@ -79,10 +90,41 @@ final class ClipboardHistoryFilterBar: NSView {
         delegate?.filterBar(self, didToggle: type, isActive: activeTypeFilters.contains(type))
     }
 
+    /// Updates the per-type counts shown on each chip; types with no items are dimmed.
+    func updateCounts(_ counts: [ClipboardItemType: Int]) {
+        typeCounts = counts
+        updateChipAppearances()
+    }
+
+    private func attributedTitle(for type: ClipboardItemType, isActive: Bool) -> NSAttributedString {
+        let nameColor: NSColor = isActive ? .controlAccentColor : .secondaryLabelColor
+        let result = NSMutableAttributedString(
+            string: type.displayName,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                .foregroundColor: nameColor
+            ]
+        )
+        if let count = typeCounts[type], count > 0 {
+            let countColor: NSColor = isActive ? .controlAccentColor : .tertiaryLabelColor
+            result.append(NSAttributedString(
+                string: "  \(count)",
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+                    .foregroundColor: countColor
+                ]
+            ))
+        }
+        return result
+    }
+
     func updateChipAppearances() {
         for (type, chip) in chipButtons {
             let isActive = activeTypeFilters.contains(type)
+            let count = typeCounts[type] ?? 0
             chip.state = isActive ? .on : .off
+            chip.attributedTitle = attributedTitle(for: type, isActive: isActive)
+            chip.alphaValue = (count == 0 && !isActive) ? 0.4 : 1
             chip.setAccessibilityValue(isActive ? "Selected" : "Not selected")
             if isActive {
                 chip.contentTintColor = .controlAccentColor

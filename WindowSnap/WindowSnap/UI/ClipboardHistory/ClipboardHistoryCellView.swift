@@ -46,10 +46,13 @@ final class ModernTableRowView: NSTableRowView {
 
 final class ClipboardHistoryCellView: NSView {
     private static let thumbnailCache = NSCache<NSString, NSImage>()
+    private static let faviconCache = NSCache<NSString, NSImage>()
+    private static let appIconCache = NSCache<NSString, NSImage>()
     private var cardView: NSView!
     private var iconImageView: NSImageView!
     private var previewLabel: NSTextField!
     private var timestampLabel: NSTextField!
+    private var appBadgeView: NSImageView!
     private var hoverTrackingArea: NSTrackingArea?
     private var iconContainer: NSView!
     private var pinButton: NSButton!
@@ -115,7 +118,17 @@ final class ClipboardHistoryCellView: NSView {
         timestampLabel = NSTextField(labelWithString: "")
         timestampLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         timestampLabel.textColor = .secondaryLabelColor
+        timestampLabel.lineBreakMode = .byTruncatingTail
         cardView.addSubview(timestampLabel)
+
+        appBadgeView = NSImageView()
+        appBadgeView.wantsLayer = true
+        appBadgeView.imageScaling = .scaleProportionallyUpOrDown
+        appBadgeView.layer?.cornerRadius = 4
+        appBadgeView.layer?.masksToBounds = true
+        appBadgeView.layer?.borderWidth = 1.5
+        appBadgeView.isHidden = true
+        cardView.addSubview(appBadgeView)
 
         deleteButton = makeActionButton(icon: "xmark.circle", label: "Delete")
         deleteButton.target = self
@@ -137,6 +150,7 @@ final class ClipboardHistoryCellView: NSView {
         iconImageView.translatesAutoresizingMaskIntoConstraints = false
         previewLabel.translatesAutoresizingMaskIntoConstraints = false
         timestampLabel.translatesAutoresizingMaskIntoConstraints = false
+        appBadgeView.translatesAutoresizingMaskIntoConstraints = false
         deleteButton.translatesAutoresizingMaskIntoConstraints = false
         copyButton.translatesAutoresizingMaskIntoConstraints = false
         pinButton.translatesAutoresizingMaskIntoConstraints = false
@@ -157,6 +171,11 @@ final class ClipboardHistoryCellView: NSView {
 
             iconContainer.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 10),
             iconContainer.centerYAnchor.constraint(equalTo: cardView.centerYAnchor),
+
+            appBadgeView.widthAnchor.constraint(equalToConstant: 16),
+            appBadgeView.heightAnchor.constraint(equalToConstant: 16),
+            appBadgeView.centerXAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: -2),
+            appBadgeView.centerYAnchor.constraint(equalTo: iconContainer.bottomAnchor, constant: -2),
 
             previewLabel.leadingAnchor.constraint(equalTo: iconContainer.trailingAnchor, constant: 10),
             previewLabel.topAnchor.constraint(equalTo: iconContainer.topAnchor),
@@ -318,14 +337,22 @@ final class ClipboardHistoryCellView: NSView {
 
     func configure(with item: ClipboardHistoryItem) {
         currentItem = item
-        let hasImageThumbnail = item.type == .image && item.thumbnail != nil
-        setImagePreviewLayout(hasImageThumbnail)
 
         let cacheKey = item.id.uuidString as NSString
-        if item.type == .image,
-           let thumbImage = Self.thumbnailCache.object(forKey: cacheKey) ?? Self.decodeThumbnail(item.thumbnail) {
+        let thumbnailImage: NSImage? = item.type == .image
+            ? (Self.thumbnailCache.object(forKey: cacheKey) ?? Self.decodeThumbnail(item.thumbnail))
+            : nil
+        let hasImageThumbnail = thumbnailImage != nil
+        let faviconImage: NSImage? = item.type == .url ? Self.favicon(for: item) : nil
+        setImagePreviewLayout(hasImageThumbnail)
+
+        if let thumbImage = thumbnailImage {
             Self.thumbnailCache.setObject(thumbImage, forKey: cacheKey)
             iconImageView.image = thumbImage
+            iconImageView.contentTintColor = nil
+            iconImageView.imageScaling = .scaleProportionallyUpOrDown
+        } else if let faviconImage {
+            iconImageView.image = faviconImage
             iconImageView.contentTintColor = nil
             iconImageView.imageScaling = .scaleProportionallyUpOrDown
         } else if let image = NSImage(systemSymbolName: item.type.icon, accessibilityDescription: item.type.displayName) {
@@ -340,11 +367,14 @@ final class ClipboardHistoryCellView: NSView {
             } else {
                 previewLabel.stringValue = "Copied Image"
             }
+        } else if item.type == .url, let title = item.urlTitle, !title.isEmpty {
+            previewLabel.stringValue = title
         } else {
             previewLabel.stringValue = item.preview
         }
 
-        timestampLabel.stringValue = Self.relativeTimeDescription(since: item.timestamp)
+        timestampLabel.attributedStringValue = subtitle(for: item)
+        configureAppBadge(for: item)
         setAccessibilityRole(.group)
         setAccessibilityLabel("\(item.type.displayName), \(previewLabel.stringValue), \(timestampLabel.stringValue)")
 
@@ -359,6 +389,64 @@ final class ClipboardHistoryCellView: NSView {
         updatePinButtonState(isPinned: item.isPinned)
         updatePinnedAppearance(isPinned: item.isPinned)
         updateAppearance()
+    }
+
+    /// Builds the second line: `[source app / domain] · time [· metadata]`, with the
+    /// metadata segment rendered dimmer so it reads as a tag.
+    private func subtitle(for item: ClipboardHistoryItem) -> NSAttributedString {
+        let font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        let secondary: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+        let tertiary: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor.tertiaryLabelColor]
+
+        var leading: String?
+        if item.type == .url, let domain = item.domain {
+            leading = domain
+        } else if let appName = item.sourceAppName, !appName.isEmpty {
+            leading = appName
+        }
+
+        let result = NSMutableAttributedString()
+        if let leading {
+            result.append(NSAttributedString(string: leading + "  \u{00B7}  ", attributes: secondary))
+        }
+        result.append(NSAttributedString(
+            string: Self.relativeTimeDescription(since: item.timestamp),
+            attributes: secondary
+        ))
+        if let tag = item.metadataTag {
+            result.append(NSAttributedString(string: "  \u{00B7}  " + tag, attributes: tertiary))
+        }
+        return result
+    }
+
+    private func configureAppBadge(for item: ClipboardHistoryItem) {
+        guard let icon = Self.appIcon(forBundleIdentifier: item.sourceBundleIdentifier) else {
+            appBadgeView.isHidden = true
+            appBadgeView.image = nil
+            return
+        }
+        appBadgeView.image = icon
+        appBadgeView.isHidden = false
+        appBadgeView.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
+    }
+
+    private static func favicon(for item: ClipboardHistoryItem) -> NSImage? {
+        guard let encoded = item.faviconData, !encoded.isEmpty else { return nil }
+        let key = item.id.uuidString as NSString
+        if let cached = faviconCache.object(forKey: key) { return cached }
+        guard let data = Data(base64Encoded: encoded), let image = NSImage(data: data) else { return nil }
+        faviconCache.setObject(image, forKey: key)
+        return image
+    }
+
+    private static func appIcon(forBundleIdentifier bundleID: String?) -> NSImage? {
+        guard let bundleID, !bundleID.isEmpty else { return nil }
+        let key = bundleID as NSString
+        if let cached = appIconCache.object(forKey: key) { return cached }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        appIconCache.setObject(icon, forKey: key)
+        return icon
     }
 
     private func updatePinButtonState(isPinned: Bool) {
@@ -427,5 +515,6 @@ final class ClipboardHistoryCellView: NSView {
         super.viewDidChangeEffectiveAppearance()
         updateAppearance()
         updatePinnedAppearance(isPinned: currentItem?.isPinned ?? false)
+        appBadgeView.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
     }
 }
