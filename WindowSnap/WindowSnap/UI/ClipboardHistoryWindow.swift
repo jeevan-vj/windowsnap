@@ -704,6 +704,21 @@ extension ClipboardHistoryWindow: ClipboardHistorySearchBarDelegate {
     func searchBarFocusDidChange(_ searchBar: ClipboardHistorySearchBar, focused: Bool) {
         _ = focused
     }
+
+    func searchBarDidConfirmSelection(_ searchBar: ClipboardHistorySearchBar) {
+        copySelectedItem()
+    }
+
+    func searchBar(_ searchBar: ClipboardHistorySearchBar, didRequestMove direction: Int) {
+        guard let next = ClipboardHistoryFilterModel.nextSelectableRow(
+            after: selectedIndex,
+            direction: direction,
+            in: displayItems
+        ) else { return }
+        selectedIndex = next
+        tableView.selectRowIndexes(IndexSet(integer: selectedIndex), byExtendingSelection: false)
+        tableView.scrollRowToVisible(selectedIndex)
+    }
 }
 
 extension ClipboardHistoryWindow: ClipboardHistoryFilterBarDelegate {

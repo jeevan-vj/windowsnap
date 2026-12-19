@@ -74,6 +74,11 @@ protocol ClipboardHistorySearchBarDelegate: AnyObject {
     func searchBarClearHistoryRequested(_ searchBar: ClipboardHistorySearchBar)
     func searchBarCloseRequested(_ searchBar: ClipboardHistorySearchBar)
     func searchBarFocusDidChange(_ searchBar: ClipboardHistorySearchBar, focused: Bool)
+    /// Return pressed while editing the search field: paste the selected item.
+    func searchBarDidConfirmSelection(_ searchBar: ClipboardHistorySearchBar)
+    /// Up/Down pressed while editing the search field: move the list selection.
+    /// `direction` is +1 for down, -1 for up.
+    func searchBar(_ searchBar: ClipboardHistorySearchBar, didRequestMove direction: Int)
 }
 
 final class ClipboardHistorySearchBar: NSView {
@@ -135,6 +140,7 @@ final class ClipboardHistorySearchBar: NSView {
         searchField.font = NSFont.systemFont(ofSize: 14.5)
         searchField.target = self
         searchField.action = #selector(searchFieldChanged(_:))
+        searchField.delegate = self
         searchField.setAccessibilityLabel("Search clipboard history")
         searchField.setAccessibilityRole(.textField)
         searchContainerView.addSubview(searchField)
@@ -319,5 +325,26 @@ final class ClipboardHistorySearchBar: NSView {
         super.viewDidChangeEffectiveAppearance()
         searchContainerView.layer?.backgroundColor = NSColor.textBackgroundColor.withAlphaComponent(0.18).cgColor
         animateSearchFocus(focused: isSearchFieldFocused)
+    }
+}
+
+extension ClipboardHistorySearchBar: NSTextFieldDelegate {
+    /// Route Return and Up/Down from the field editor to list actions so the
+    /// documented "Enter pastes the selected item" works while filtering, instead
+    /// of the keystrokes being swallowed by the focused search field.
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)):
+            delegate?.searchBarDidConfirmSelection(self)
+            return true
+        case #selector(NSResponder.moveDown(_:)):
+            delegate?.searchBar(self, didRequestMove: 1)
+            return true
+        case #selector(NSResponder.moveUp(_:)):
+            delegate?.searchBar(self, didRequestMove: -1)
+            return true
+        default:
+            return false
+        }
     }
 }

@@ -23,6 +23,8 @@ ClipboardManager.getHistory()
 - Escape while search focused and non-empty: clears search and re-filters; does not close window
 - Escape when search empty or not editing: closes window
 - Cmd+F: focus search field
+- Return while the search field is focused: pastes the selected item (same as the table). The keystroke is routed from the field editor, not swallowed by the search field.
+- Up/Down while the search field is focused: move the list selection (so you can filter, then arrow + Return without leaving the field)
 
 ## Type Filters
 
@@ -55,8 +57,10 @@ ClipboardManager.getHistory()
 
 1. Store `previousApp` when window opens
 2. Copy item via `ClipboardManager.copyToClipboard`
-3. Verify pasteboard `changeCount` (up to 3 attempts, 50ms apart)
-4. Hide window, activate previous app, simulate Cmd+V (150ms delay after activate)
+3. Hide window and request activation of `previousApp`
+4. Wait for `previousApp` to become frontmost (`didActivateApplicationNotification`), then simulate Cmd+V after a short settle delay. A fixed timeout (0.6s) pastes anyway if activation is never confirmed, so a missed notification never drops the paste.
+
+A fixed delay after `activate` is not enough: the clipboard window activates WindowSnap (an accessory app) to take key focus, and macOS returns activation to the previous app asynchronously. Pasting before that app is frontmost sends Cmd+V into nothing, so the item is copied but never lands at the cursor.
 
 ## Periodic Refresh
 
