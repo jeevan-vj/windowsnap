@@ -25,6 +25,7 @@ assert_executable() {
 
 workflow_run_blocks_contain() {
   local file="$1" pattern="$2"
+  # Read all of awk's output. With pipefail, an early grep exit can turn a match into a SIGPIPE failure.
   awk '
     /^[[:space:]]+run:[[:space:]]*\|[[:space:]]*$/ {
       in_run = 1
@@ -44,7 +45,7 @@ workflow_run_blocks_contain() {
       }
       print
     }
-  ' "$file" | grep -Eq -- "$pattern"
+  ' "$file" | grep -E -- "$pattern" > /dev/null
 }
 
 assert_workflow_run_not_contains() {
