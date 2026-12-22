@@ -1,11 +1,13 @@
 import AppKit
 import Foundation
+import WindowSnapCore
 
 extension Notification.Name {
     static let openPreferences = Notification.Name("openPreferences")
     static let builtInShortcutsDidChange = Notification.Name("builtInShortcutsDidChange")
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var windowManager: WindowManager?
@@ -30,7 +32,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ScreenRecordingPermissions.logDiagnostics(reason: "launch")
         setupMenuBarApp()
         configureShortcutDefaults()
+        UpdateManager.shared.initialize()
         initializeManagers()
+        regionShareController?.restoreOpenZonesIfNeeded()
         accessibilityAvailable = AccessibilityPermissions.hasPermissions()
         setupSleepWakeNotifications()
         startHealthCheck()
@@ -50,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     
     func applicationWillTerminate(_ notification: Notification) {
         shortcutManager?.unregisterAllShortcuts()
-        clipboardManager?.stopMonitoring()
+        clipboardManager?.shutdown()
         textExpansionEngine?.stop()
         regionShareController?.stopVirtualCameraShare()
         VirtualDisplayController.shared.disconnect()
@@ -68,13 +72,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcutManager = ShortcutManager()
         ShortcutManager.active = shortcutManager
         statusBarController = StatusBarController()
-        throwController = MainActor.assumeIsolated { WindowThrowController.shared }
+        throwController = WindowThrowController.shared
+        regionShareController = RegionShareController.shared
         workspaceManager = WorkspaceManager.shared
         clipboardManager = ClipboardManager.shared
         textExpanderManager = TextExpanderManager.shared
         textExpansionEngine = TextExpansionEngine.shared
         
         setupDefaultShortcuts()
+        clipboardManager?.startMonitoring()
         setupTextExpander()
     }
 
@@ -176,9 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         
         // RECTANGLE PRO FEATURE: Register window throw shortcut
-        MainActor.assumeIsolated {
-            throwController?.registerThrowShortcut(with: shortcutManager)
-        }
+        throwController?.registerThrowShortcut(with: shortcutManager)
         
         // CLIPBOARD HISTORY FEATURE: Register clipboard history shortcut
         let success = shortcutManager.registerGlobalShortcut("cmd+shift+v") {
@@ -195,14 +199,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             AppLog.shortcuts.error("Failed to register snippet picker shortcut")
         }
         
-        // Start clipboard monitoring
-        clipboardManager?.startMonitoring()
-        
         // REGION SHARE FEATURE: Register region share shortcut
-        MainActor.assumeIsolated {
-            regionShareController = RegionShareController.shared
-            regionShareController?.registerShortcut(with: shortcutManager)
-        }
+        regionShareController?.registerShortcut(with: shortcutManager)
 
         // User-defined shortcuts register after built-ins so conflicts are reported
         // without displacing the app's documented defaults.
@@ -351,9 +349,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             textExpansionEngine?.restart()
         }
         
-        MainActor.assumeIsolated {
-            regionShareController?.recoverVirtualCameraAfterWake()
-        }
+        regionShareController?.recoverVirtualCameraAfterWake()
+        regionShareController?.restoreOpenZonesIfNeeded()
         VirtualDisplayController.shared.recoverAfterWake()
         windowManager = WindowManager.shared
         
@@ -363,7 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Health Check
     private func startHealthCheck() {
         let timer = Timer.scheduledTimer(withTimeInterval: healthCheckInterval, repeats: true) { [weak self] _ in
-            self?.performHealthCheck()
+            Task { @MainActor in self?.performHealthCheck() }
         }
         timer.tolerance = healthCheckInterval * 0.15
         healthCheckTimer = timer

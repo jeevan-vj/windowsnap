@@ -1,4 +1,5 @@
 import AppKit
+import WindowSnapClipboard
 
 protocol ClipboardHistoryCellDelegate: AnyObject {
     func clipboardCellDidRequestCopy(_ cell: ClipboardHistoryCellView, item: ClipboardHistoryItem)
@@ -44,9 +45,44 @@ final class ModernTableRowView: NSTableRowView {
     }
 }
 
+/// Keeps decoded clipboard images for the lifetime of one history presentation.
+final class ClipboardHistoryImageCache {
+    private let thumbnails = NSCache<NSString, NSImage>()
+    private let favicons = NSCache<NSString, NSImage>()
+
+    func image(for item: ClipboardHistoryItem) -> NSImage? {
+        let cache: NSCache<NSString, NSImage>
+        let encoded: String?
+        switch item.type {
+        case .image:
+            cache = thumbnails
+            encoded = item.thumbnail
+        case .url:
+            cache = favicons
+            encoded = item.faviconData
+        case .text, .richText, .file:
+            return nil
+        }
+
+        guard let encoded, !encoded.isEmpty else { return nil }
+        let key = item.id.uuidString as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        guard let data = Data(base64Encoded: encoded), let image = NSImage(data: data) else { return nil }
+        cache.setObject(image, forKey: key)
+        return image
+    }
+
+    func removeFavicons() {
+        favicons.removeAllObjects()
+    }
+
+    func removeAll() {
+        removeFavicons()
+        thumbnails.removeAllObjects()
+    }
+}
+
 final class ClipboardHistoryCellView: NSView {
-    private static let thumbnailCache = NSCache<NSString, NSImage>()
-    private static let faviconCache = NSCache<NSString, NSImage>()
     private static let appIconCache = NSCache<NSString, NSImage>()
     private var cardView: NSView!
     private var iconImageView: NSImageView!
@@ -335,28 +371,19 @@ final class ClipboardHistoryCellView: NSView {
         setButtonsVisible(isSelected)
     }
 
-    func configure(with item: ClipboardHistoryItem) {
+    func configure(with item: ClipboardHistoryItem, imageCache: ClipboardHistoryImageCache = ClipboardHistoryImageCache()) {
         currentItem = item
 
-        let cacheKey = item.id.uuidString as NSString
-        let thumbnailImage: NSImage? = item.type == .image
-            ? (Self.thumbnailCache.object(forKey: cacheKey) ?? Self.decodeThumbnail(item.thumbnail))
-            : nil
-        let hasImageThumbnail = thumbnailImage != nil
-        let faviconImage: NSImage? = item.type == .url ? Self.favicon(for: item) : nil
+        let previewImage = imageCache.image(for: item)
+        let hasImageThumbnail = item.type == .image && previewImage != nil
         setImagePreviewLayout(hasImageThumbnail)
 
-        if let thumbImage = thumbnailImage {
-            Self.thumbnailCache.setObject(thumbImage, forKey: cacheKey)
-            iconImageView.image = thumbImage
+        if let previewImage {
+            iconImageView.image = previewImage
             iconImageView.contentTintColor = nil
             iconImageView.imageScaling = .scaleProportionallyUpOrDown
-        } else if let faviconImage {
-            iconImageView.image = faviconImage
-            iconImageView.contentTintColor = nil
-            iconImageView.imageScaling = .scaleProportionallyUpOrDown
-        } else if let image = NSImage(systemSymbolName: item.type.icon, accessibilityDescription: item.type.displayName) {
-            iconImageView.image = image
+        } else {
+            iconImageView.image = NSImage(systemSymbolName: item.type.icon, accessibilityDescription: item.type.displayName)
             iconImageView.contentTintColor = .controlAccentColor
             iconImageView.imageScaling = .scaleProportionallyDown
         }
@@ -430,15 +457,6 @@ final class ClipboardHistoryCellView: NSView {
         appBadgeView.layer?.borderColor = NSColor.windowBackgroundColor.cgColor
     }
 
-    private static func favicon(for item: ClipboardHistoryItem) -> NSImage? {
-        guard let encoded = item.faviconData, !encoded.isEmpty else { return nil }
-        let key = item.id.uuidString as NSString
-        if let cached = faviconCache.object(forKey: key) { return cached }
-        guard let data = Data(base64Encoded: encoded), let image = NSImage(data: data) else { return nil }
-        faviconCache.setObject(image, forKey: key)
-        return image
-    }
-
     private static func appIcon(forBundleIdentifier bundleID: String?) -> NSImage? {
         guard let bundleID, !bundleID.isEmpty else { return nil }
         let key = bundleID as NSString
@@ -504,11 +522,6 @@ final class ClipboardHistoryCellView: NSView {
                 button.layer?.transform = CATransform3DIdentity
             }
         })
-    }
-
-    private static func decodeThumbnail(_ encoded: String?) -> NSImage? {
-        guard let encoded, let data = Data(base64Encoded: encoded) else { return nil }
-        return NSImage(data: data)
     }
 
     override func viewDidChangeEffectiveAppearance() {

@@ -8,6 +8,12 @@ APP_NAME="WindowSnap"
 BUNDLE_ID="com.jeevanwijerathna.windowsnap"
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
+source "$ROOT_DIR/scripts/sparkle.sh"
+if sparkle_enabled && ! valid_sparkle_public_key "${SPARKLE_PUBLIC_KEY:-}"; then
+  echo 'WINDOWSNAP_SPARKLE=1 requires a base64 SPARKLE_PUBLIC_KEY (32 bytes).' >&2
+  exit 1
+fi
+
 # Stable signing identity for local/dev builds. macOS ties Screen Recording and
 # Accessibility grants to the code signature, so ad-hoc or alternating
 # identities make the permission prompt come back on every rebuild.
@@ -140,6 +146,9 @@ else
 </dict></plist>
 EOF
 fi
+if sparkle_enabled; then
+  embed_sparkle "$ROOT_DIR" "$CONTENTS_DIR"
+fi
 echo -e "${GREEN}✓${NC} Info.plist created"
 echo ""
 
@@ -245,6 +254,8 @@ echo ""
 
 # Create zip archive
 echo "Creating distribution archive..."
+# A previous archive may contain a framework absent from this build.
+rm -f "$DIST_DIR/${APP_NAME}.zip"
 ( cd "$DIST_DIR" && zip -qry "${APP_NAME}.zip" "${APP_NAME}.app" )
 echo -e "${GREEN}✓${NC} Archive created: ${APP_NAME}.zip"
 echo ""

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapExpansion
 
 final class FillInFormController: NSWindowController, NSWindowDelegate {
     private static let fieldWidth: CGFloat = 388

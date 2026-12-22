@@ -1,4 +1,5 @@
 import Foundation
+import WindowSnapExpansion
 
 enum SnippetPickerSectionItem {
     case header(String)

@@ -30,6 +30,19 @@ final class RegionFrameHub: RegionFrameSink {
             ?? defaultAppGroupIdentifier
     }
 
+    /// A retiring engine may still hold a frame when its replacement starts.
+    private final class SessionSink: RegionFrameSink {
+        weak var hub: RegionFrameHub?
+
+        init(hub: RegionFrameHub) {
+            self.hub = hub
+        }
+
+        func regionCaptureDidOutputFrame(_ frame: CVPixelBuffer, presentationTime: CMTime) {
+            hub?.enqueue(frame, presentationTime: presentationTime, source: self)
+        }
+    }
+
     private struct PendingFrame {
         let pixelBuffer: CVPixelBuffer
         let presentationTime: CMTime
@@ -44,6 +57,8 @@ final class RegionFrameHub: RegionFrameSink {
     private let frameRate: Int
     private let fileManager: FileManager
     private var pendingFrame: PendingFrame?
+    private var currentSink: SessionSink?
+    private var generation: UInt64 = 0
     private var isDrainScheduled = false
     private var nextSequence: UInt64 = 0
     private var lastPublishedPresentationTime = CMTime.invalid
@@ -85,6 +100,10 @@ final class RegionFrameHub: RegionFrameSink {
         self.directory = resolvedDirectory
         self.metadataURL = resolvedDirectory.appendingPathComponent("metadata.json")
         self.legacyFrameURL = resolvedDirectory.appendingPathComponent("latest.bgra")
+
+        // Create the shared directory once; the per-frame writer no longer touches the filesystem
+        // beyond the atomic metadata write.
+        try? fileManager.createDirectory(at: resolvedDirectory, withIntermediateDirectories: true)
     }
 
     var currentMetadata: RegionFrameMetadata? {
@@ -106,36 +125,58 @@ final class RegionFrameHub: RegionFrameSink {
         }
     }
 
+    /// Only the current engine can publish frames into this session.
+    func beginSession() -> RegionFrameSink {
+        let sink = SessionSink(hub: self)
+        replaceSession(with: sink)
+        return sink
+    }
+
     func markInactive() {
+        replaceSession(with: nil)
+    }
+
+    private func replaceSession(with sink: SessionSink?) {
         pendingLock.lock()
+        currentSink = sink
+        generation &+= 1
         pendingFrame = nil
-        pendingLock.unlock()
+        isDrainScheduled = false
         queue.async { [weak self] in
             self?.publishPlaceholderLocked(width: 1280, height: 720)
         }
+        pendingLock.unlock()
     }
 
     func regionCaptureDidOutputFrame(_ frame: CVPixelBuffer, presentationTime: CMTime) {
+        enqueue(frame, presentationTime: presentationTime, source: nil)
+    }
+
+    private func enqueue(_ frame: CVPixelBuffer, presentationTime: CMTime, source: SessionSink?) {
         pendingLock.lock()
-        nextSequence &+= 1
+        defer { pendingLock.unlock() }
+        guard currentSink === source else { return }
+        if let pendingFrame, pendingFrame.presentationTime.isValid, presentationTime.isValid,
+           CMTimeCompare(presentationTime, pendingFrame.presentationTime) <= 0 { return }
         pendingFrame = PendingFrame(
             pixelBuffer: frame,
             presentationTime: presentationTime,
-            sequence: nextSequence
+            sequence: generation
         )
-        let shouldSchedule = !isDrainScheduled
+        guard !isDrainScheduled else { return }
         isDrainScheduled = true
-        pendingLock.unlock()
-
-        guard shouldSchedule else { return }
-        queue.async { [weak self] in
-            self?.drainPendingFramesLocked()
+        queue.async { [weak self, generation] in
+            self?.drainPendingFramesLocked(generation: generation)
         }
     }
 
-    private func drainPendingFramesLocked() {
+    private func drainPendingFramesLocked(generation: UInt64) {
         while true {
             pendingLock.lock()
+            guard self.generation == generation else {
+                pendingLock.unlock()
+                return
+            }
             guard let pendingFrame else {
                 isDrainScheduled = false
                 pendingLock.unlock()
@@ -150,20 +191,19 @@ final class RegionFrameHub: RegionFrameSink {
                 continue
             }
 
+            nextSequence &+= 1
             publishFrameLocked(
                 pendingFrame.pixelBuffer,
                 presentationTime: pendingFrame.presentationTime,
-                sequence: pendingFrame.sequence,
+                sequence: nextSequence,
                 isPlaceholder: false
             )
         }
     }
 
     private func publishPlaceholderLocked(width: Int, height: Int) {
-        pendingLock.lock()
         nextSequence &+= 1
         let sequence = nextSequence
-        pendingLock.unlock()
         guard let pixelBuffer = makePooledPixelBuffer(width: width, height: height) else { return }
 
         CVPixelBufferLockBaseAddress(pixelBuffer, [])
@@ -244,7 +284,6 @@ final class RegionFrameHub: RegionFrameSink {
         )
 
         do {
-            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
             let metadataData = try JSONEncoder().encode(metadata)
             try metadataData.write(to: metadataURL, options: .atomic)
             publishedBuffers.append(pixelBuffer)

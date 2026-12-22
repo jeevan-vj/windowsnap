@@ -1,6 +1,7 @@
 import AppKit
 @testable import WindowSnap
 import XCTest
+import WindowSnapExpansion
 
 final class FillInFormControllerTests: XCTestCase {
     func testInsertFiresValuesOnceAndCloseDoesNotCancel() {

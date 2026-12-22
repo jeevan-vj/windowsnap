@@ -1,6 +1,8 @@
 import AppKit
 @testable import WindowSnap
 import XCTest
+import WindowSnapClipboard
+import WindowSnapCore
 
 final class ProductUIRemediationTests: XCTestCase {
     private var suiteNames: [String] = []
@@ -126,6 +128,7 @@ final class ProductUIRemediationTests: XCTestCase {
         XCTAssertFalse(controller.window?.contentView?.subviews.contains(where: { $0 is NSTabView }) == true)
     }
 
+    @MainActor
     func testStatusMenuUsesNativeShortcutColumnsAndReducedHierarchy() throws {
         let controller = StatusBarController()
         let menu = try XCTUnwrap(controller.menuForTesting)
@@ -148,6 +151,7 @@ final class ProductUIRemediationTests: XCTestCase {
         XCTAssertNotNil(clipboard.item(withTitle: "Pause History"))
     }
 
+    @MainActor
     func testMenuBarIconUsesNativeTemplateSymbol() throws {
         let image = StatusBarController.makeMenuBarIcon()
 

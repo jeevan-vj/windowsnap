@@ -61,9 +61,9 @@ echo ""
 echo "📊 Data Model Tests"
 echo "------------------"
 
-run_test "WorkspaceArrangement struct defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'struct WorkspaceArrangement'"
-run_test "AppLayout struct defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'struct AppLayout'"
-run_test "WindowLayout struct defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'struct WindowLayout'"
+run_test "WorkspaceArrangement struct defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/Sources/WindowSnapCore/WorkspaceArrangement.swift' 'struct WorkspaceArrangement'"
+run_test "AppLayout struct defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/Sources/WindowSnapCore/WorkspaceArrangement.swift' 'struct AppLayout'"
+run_test "WindowLayout struct defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/Sources/WindowSnapCore/WorkspaceArrangement.swift' 'struct WindowLayout'"
 run_test "WorkspaceManager class defined" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'class WorkspaceManager'"
 
 # Test 4: Core Functionality Tests
@@ -115,7 +115,7 @@ echo "-----------------------"
 run_test "CRUD operations for arrangements" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'addArrangement.*removeArrangement.*updateArrangement'"
 run_test "Arrangement validation (duplicate names)" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'duplicate.*name'"
 run_test "Arrangement validation (duplicate shortcuts)" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'duplicate.*shortcut'"
-run_test "Last used timestamp tracking" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'markAsUsed'"
+run_test "Last used timestamp tracking" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/Sources/WindowSnapCore/WorkspaceArrangement.swift' 'markAsUsed'"
 
 # Test 9: Error Handling Tests
 echo ""
@@ -133,8 +133,8 @@ echo "⭐ Advanced Features Tests"
 echo "-------------------------"
 
 run_test "Keyboard shortcut support" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'registerShortcut'"
-run_test "Display description generation" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'displayDescription'"
-run_test "Bundle identifier tracking" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'appBundleIdentifiers'"
+run_test "Display description generation" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/Sources/WindowSnapCore/WorkspaceArrangement.swift' 'displayDescription'"
+run_test "Bundle identifier tracking" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/Sources/WindowSnapCore/WorkspaceArrangement.swift' 'appBundleIdentifiers'"
 run_test "Workspace state preservation for undo" "check_file_content '/Users/jeevan.wijerathna/jeevan/projects/windowsnap/WindowSnap/WindowSnap/Core/WorkspaceManager.swift' 'saveWorkspaceStateForUndo'"
 
 # Test 11: Release Build Test

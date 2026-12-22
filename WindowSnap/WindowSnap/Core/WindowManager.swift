@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import ApplicationServices
 import Carbon
+import WindowSnapCore
 
 class WindowManager {
     static let shared = WindowManager()
@@ -151,7 +152,7 @@ class WindowManager {
         let axScreenFrame = convertNSScreenToAXCoordinates(containingScreen.visibleFrame)
         
         // Calculate target frame directly in AX coordinate system using actual position
-        guard let targetAXFrame = calculateAXFrame(
+        guard let targetAXFrame = GridCalculator.axFrame(
             for: actualPosition,
             in: axScreenFrame,
             currentSize: window.frame.size
@@ -364,80 +365,6 @@ class WindowManager {
         return NSScreen.main
     }
 
-    // Calculate frame in AX coordinate system
-    func calculateAXFrame(
-        for position: GridPosition,
-        in axScreenFrame: CGRect,
-        currentSize: CGSize? = nil
-    ) -> CGRect? {
-        switch position {
-        // Halves
-        case .leftHalf:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY, 
-                         width: axScreenFrame.width / 2, height: axScreenFrame.height)
-        case .rightHalf:
-            return CGRect(x: axScreenFrame.minX + axScreenFrame.width / 2, y: axScreenFrame.minY,
-                         width: axScreenFrame.width / 2, height: axScreenFrame.height)
-        case .topHalf:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY,
-                         width: axScreenFrame.width, height: axScreenFrame.height / 2)
-        case .bottomHalf:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY + axScreenFrame.height / 2,
-                         width: axScreenFrame.width, height: axScreenFrame.height / 2)
-        
-        // Quarters
-        case .topLeft:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY,
-                         width: axScreenFrame.width / 2, height: axScreenFrame.height / 2)
-        case .topRight:
-            return CGRect(x: axScreenFrame.minX + axScreenFrame.width / 2, y: axScreenFrame.minY,
-                         width: axScreenFrame.width / 2, height: axScreenFrame.height / 2)
-        case .bottomLeft:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY + axScreenFrame.height / 2,
-                         width: axScreenFrame.width / 2, height: axScreenFrame.height / 2)
-        case .bottomRight:
-            return CGRect(x: axScreenFrame.minX + axScreenFrame.width / 2, y: axScreenFrame.minY + axScreenFrame.height / 2,
-                         width: axScreenFrame.width / 2, height: axScreenFrame.height / 2)
-        
-        // Thirds
-        case .leftThird:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY,
-                         width: axScreenFrame.width / 3, height: axScreenFrame.height)
-        case .centerThird:
-            return CGRect(x: axScreenFrame.minX + axScreenFrame.width / 3, y: axScreenFrame.minY,
-                         width: axScreenFrame.width / 3, height: axScreenFrame.height)
-        case .rightThird:
-            return CGRect(x: axScreenFrame.minX + (axScreenFrame.width * 2 / 3), y: axScreenFrame.minY,
-                         width: axScreenFrame.width / 3, height: axScreenFrame.height)
-        
-        // Two-Thirds
-        case .leftTwoThirds:
-            return CGRect(x: axScreenFrame.minX, y: axScreenFrame.minY,
-                         width: axScreenFrame.width * 2 / 3, height: axScreenFrame.height)
-        case .rightTwoThirds:
-            return CGRect(x: axScreenFrame.minX + axScreenFrame.width / 3, y: axScreenFrame.minY,
-                         width: axScreenFrame.width * 2 / 3, height: axScreenFrame.height)
-        
-        // Special
-        case .maximize:
-            return axScreenFrame
-        case .center:
-            let fallback = CGSize(
-                width: min(800, axScreenFrame.width * 0.8),
-                height: min(600, axScreenFrame.height * 0.8)
-            )
-            let size = CGSize(
-                width: min(max(currentSize?.width ?? fallback.width, 100), axScreenFrame.width),
-                height: min(max(currentSize?.height ?? fallback.height, 100), axScreenFrame.height)
-            )
-            let centerOrigin = CGPoint(
-                x: axScreenFrame.minX + (axScreenFrame.width - size.width) / 2,
-                y: axScreenFrame.minY + (axScreenFrame.height - size.height) / 2
-            )
-            return CGRect(origin: centerOrigin, size: size)
-        }
-    }
-    
     // Move window to AX frame (like Spectacle does)
     private func moveWindowToAXFrame(_ window: WindowInfo, frame: CGRect) {
         guard let axElement = window.axElement else {

@@ -1,5 +1,6 @@
 import XCTest
 @testable import WindowSnap
+import WindowSnapCapture
 
 final class FakeVirtualDisplayAdapter: VirtualDisplayCreating {
     var isAvailable = true

@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Carbon
+import WindowSnapExpansion
 
 /// Service that captures global keyboard events to detect text expansion triggers
 final class GlobalKeyCaptureService {

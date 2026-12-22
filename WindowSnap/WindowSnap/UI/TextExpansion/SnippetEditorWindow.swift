@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapExpansion
 
 final class SnippetEditorWindow: NSWindowController {
     var onSave: ((TextExpansionSnippet) -> Bool)?

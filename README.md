@@ -60,7 +60,7 @@ Building from source ensures you trust the code:
 
 1. **Clone the repository:**
    ```bash
-   git clone <repository-url>
+   git clone https://github.com/jeevan-vj/windowsnap.git
    cd windowsnap
    ```
 
@@ -123,49 +123,22 @@ WindowSnap requires accessibility permissions to manage windows:
 - Shortcuts work consistently across all connected displays
 - Each monitor's visible area (excluding dock/menu bar) is calculated correctly
 
-## Project Structure
+## Package structure
 
-```
-WindowSnap/
-├── WindowSnap/
-│   ├── App/
-│   │   ├── AppDelegate.swift         # Application lifecycle
-│   │   ├── WindowSnapApp.swift       # Main entry point
-│   │   └── Info.plist               # App configuration
-│   ├── Core/
-│   │   ├── WindowManager.swift       # Window detection & manipulation
-│   │   ├── ShortcutManager.swift     # Global keyboard shortcuts
-│   │   ├── GridCalculator.swift      # Position calculations
-│   │   └── PreferencesManager.swift  # Settings persistence
-│   ├── UI/
-│   │   ├── StatusBarController.swift # Menu bar interface
-│   │   └── PreferencesWindow.swift   # Settings window
-│   ├── Models/
-│   │   ├── WindowInfo.swift          # Window data structure
-│   │   ├── GridPosition.swift        # Position enumerations
-│   │   └── ShortcutBinding.swift     # Keyboard shortcut data
-│   └── Utils/
-│       ├── AccessibilityPermissions.swift  # Permission handling
-│       ├── ScreenUtils.swift               # Screen information
-│       └── Extensions.swift                # Utility extensions
-└── Package.swift                     # Swift Package Manager
-```
+The `WindowSnap` executable owns AppKit windows, system permissions, keyboard events and live capture. Its four Swift Package Manager targets expose package APIs without depending on the executable or each other:
 
-## Architecture
+- `WindowSnapCore` calculates snap frames, cycles shortcuts and migrates workspace layouts.
+- `WindowSnapClipboard` stores, filters and applies retention rules to clipboard history.
+- `WindowSnapCapture` models regions and controls capture and virtual display state transitions.
+- `WindowSnapExpansion` parses snippets, expands macros and tracks usage.
 
-### Core Components
+Keep platform side effects in the executable. Put deterministic decisions in `WindowSnap/Sources/<target>` and their tests in `WindowSnap/Tests/<target>Tests`. Use `WindowSnapTests` for integration with app controllers.
 
-- **WindowManager**: Handles window detection using Accessibility APIs and CGWindowListCopyWindowInfo
-- **GridCalculator**: Calculates precise window frames for different grid positions
-- **ShortcutManager**: Registers global keyboard shortcuts using Carbon Event Manager
-- **StatusBarController**: Manages the menu bar interface and user interactions
+## Clipboard privacy
 
-### Key Technologies
+WindowSnap keeps clipboard history on this Mac. URL previews default to off. If you enable previews in Settings > Clipboard, WindowSnap requests copied web pages and icons from their sites. Pause monitoring before copying content you want to exclude. Resuming skips the current clipboard contents.
 
-- **AppKit**: Native macOS UI framework
-- **Accessibility APIs**: For reliable window manipulation
-- **Carbon Event Manager**: For global keyboard shortcuts
-- **Core Graphics**: For screen and window geometry calculations
+When you select an item, WindowSnap copies it first. If the intended app cannot regain focus, paste manually with ⌘V.
 
 ## Troubleshooting
 
@@ -191,72 +164,18 @@ WindowSnap/
 
 ## Development
 
-### Building
+Run `make check` from the repository root before submitting changes. For a focused test, run `swift test --filter GridCalculatorTests` from `WindowSnap/`.
+
+Run the full suite from `WindowSnap/` in both configurations:
 
 ```bash
-# Debug build
-swift build
-
-# Release build  
-swift build -c release
-
-# Run tests
-swift test
+swift test --parallel
+WINDOWSNAP_APP_STORE=1 swift test --parallel
 ```
 
-### Testing
+The App Store configuration excludes private virtual display APIs and Sparkle. See [automatic updates](WindowSnap/docs/AUTO_UPDATE_SETUP.md) for signed distribution builds.
 
-```bash
-cd WindowSnap
-
-# Unit tests (clipboard filter logic, previews, sorting)
-swift test
-
-# Run app in bundle context for UI verification
-bash scripts/quick-run.sh
-
-# Manual clipboard history smoke test
-bash ../test_clipboard_history.sh
-```
-
-### Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Test thoroughly on different macOS versions
-5. Submit a pull request
-
-## Technical Notes
-
-### Accessibility APIs
-
-WindowSnap uses both CGWindowListCopyWindowInfo for window enumeration and AX APIs for manipulation:
-
-```swift
-// Window detection
-CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-
-// Window manipulation  
-AXUIElementSetAttributeValue(windowElement, kAXPositionAttribute, positionValue)
-```
-
-### Multi-Monitor Calculations
-
-Screen coordinates are handled using NSScreen.visibleFrame to exclude dock and menu bar areas:
-
-```swift
-let workingArea = screen.visibleFrame  // Excludes dock/menu bar
-let targetFrame = calculatePosition(for: .leftHalf, on: workingArea)
-```
-
-### Global Shortcuts
-
-Keyboard shortcuts are registered using Carbon Event Manager for system-wide access:
-
-```swift
-RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
-```
+For manual checks, use a signed app bundle with the required permissions. Verify clipboard paste after a focus change, zone restoration after wake and snapping across displays.
 
 ## License
 
@@ -305,6 +224,5 @@ Local artifacts are isolated under `dist/local-only/` and must not be uploaded t
 
 ## Future Improvements
 - Migrate deprecated `NSUserNotification` to `UNUserNotificationCenter` or custom HUD.
-- Add tests for coordinate conversion & multi-monitor snapping.
 - Provide localization for menu items.
 - Add preferences for custom grid sizes.

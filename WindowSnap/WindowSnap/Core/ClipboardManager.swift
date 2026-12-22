@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import WindowSnapClipboard
 
 // MARK: - Error Types
 
@@ -31,10 +32,11 @@ class ClipboardManager: NSObject {
 
     static let retentionDefaultsKey = "ClipboardHistoryRetention"
     static let pausedDefaultsKey = "ClipboardHistoryPaused"
+    static let urlPreviewsDefaultsKey = "ClipboardURLPreviewsEnabled"
     static let explicitRetentionChoiceDefaultsKey = "ClipboardHistoryHasExplicitRetentionChoice"
     static let migratedHistoryProtectionDefaultsKey = "ClipboardHistoryProtectMigratedItems"
     
-    private let pasteboard = NSPasteboard.general
+    private let pasteboard: NSPasteboard
     private var history: [ClipboardHistoryItem] = []
     /// Last pasteboard change count we have seen. Confined to the main thread,
     /// since `NSPasteboard` is only safe to touch from the main thread.
@@ -44,9 +46,11 @@ class ClipboardManager: NSObject {
     private let userDefaults: UserDefaults
     private let notificationCenter: NotificationCenter
 
-    // Background processing queue
+    // History, preview tasks and the current preview cache belong to this serial queue.
     private let processingQueue = DispatchQueue(label: "com.windowsnap.clipboard", qos: .userInitiated)
-    private let monitoringQueue = DispatchQueue(label: "com.windowsnap.clipboard.monitor", qos: .utility)
+    private let makeMetadataService: () -> any URLMetadataProviding
+    private var metadataService: (any URLMetadataProviding)?
+    private var previewTasks: [UUID: Task<Void, Never>] = [:]
 
     // Debouncing for persistence
     private var pendingSaveWorkItem: DispatchWorkItem?
@@ -68,8 +72,12 @@ class ClipboardManager: NSObject {
     init(
         store: ClipboardHistoryStore,
         userDefaults: UserDefaults,
-        notificationCenter: NotificationCenter = .default
+        notificationCenter: NotificationCenter = .default,
+        pasteboard: NSPasteboard = .general,
+        makeMetadataService: @escaping () -> any URLMetadataProviding = { URLMetadataService() }
     ) {
+        self.pasteboard = pasteboard
+        self.makeMetadataService = makeMetadataService
         self.store = store
         self.userDefaults = userDefaults
         self.notificationCenter = notificationCenter
@@ -80,6 +88,7 @@ class ClipboardManager: NSObject {
 
     deinit {
         stopMonitoring()
+        cancelURLPreviews()
         AppLog.clipboard.debug("ClipboardManager deallocated")
     }
 
@@ -88,15 +97,13 @@ class ClipboardManager: NSObject {
     func startMonitoring() {
         guard monitoringTimer == nil, !isMonitoringPaused else { return }
 
-        // Create a more efficient dispatch source timer
-        let timer = DispatchSource.makeTimerSource(queue: monitoringQueue)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: monitoringInterval)
         timer.setEventHandler { [weak self] in
-            self?.checkForClipboardChanges()
+            self?.captureClipboardIfChanged()
         }
-        timer.resume()
-
         monitoringTimer = timer
+        timer.resume()
         AppLog.clipboard.debug("Clipboard monitoring started")
     }
 
@@ -106,6 +113,17 @@ class ClipboardManager: NSObject {
         AppLog.clipboard.debug("Clipboard monitoring stopped")
     }
     
+    /// Drains queued history mutations and finishes any pending write before termination.
+    func shutdown() {
+        stopMonitoring()
+        processingQueue.sync {
+            cancelURLPreviews()
+            guard let pendingSaveWorkItem else { return }
+            pendingSaveWorkItem.cancel()
+            saveHistoryToDisk()
+        }
+    }
+
     func getHistory() -> [ClipboardHistoryItem] {
         processingQueue.sync {
             let retained = applyingRetentionIfAllowed(to: history)
@@ -153,6 +171,10 @@ class ClipboardManager: NSObject {
     }
 
     func resumeMonitoring() {
+        if isMonitoringPaused {
+            // Changes made during the pause must never enter history, even on the first tick.
+            lastObservedChangeCount = pasteboard.changeCount
+        }
         userDefaults.set(false, forKey: Self.pausedDefaultsKey)
         startMonitoring()
         postNotification(name: .clipboardPauseStateDidChange, userInfo: ["isPaused": false])
@@ -163,7 +185,9 @@ class ClipboardManager: NSObject {
     }
     
     func clearHistory() {
+        lastObservedChangeCount = pasteboard.changeCount
         processingQueue.sync {
+            cancelURLPreviews()
             pendingSaveWorkItem?.cancel()
             pendingSaveWorkItem = nil
             history.removeAll()
@@ -180,6 +204,7 @@ class ClipboardManager: NSObject {
     func deleteItem(id: UUID) {
         processingQueue.async { [weak self] in
             guard let self = self else { return }
+            self.previewTasks.removeValue(forKey: id)?.cancel()
             self.history.removeAll { $0.id == id }
             self.debouncedSaveHistoryToDisk()
             AppLog.clipboard.debug("Deleted item from clipboard history")
@@ -276,36 +301,52 @@ class ClipboardManager: NSObject {
 
     // MARK: - URL Metadata
 
-    /// Applies a page title and favicon fetched for a `.url` item, then persists and notifies.
-    func updateURLMetadata(id: UUID, title: String?, faviconData: String?) {
-        guard title != nil || faviconData != nil else { return }
-        processingQueue.async { [weak self] in
-            guard let self,
-                  let index = self.history.firstIndex(where: { $0.id == id }) else { return }
-            let current = self.history[index]
-            // Skip the write when nothing actually changes.
-            let newTitle = title ?? current.urlTitle
-            let newFavicon = faviconData ?? current.faviconData
-            guard newTitle != current.urlTitle || newFavicon != current.faviconData else { return }
-            self.history[index] = current.withURLMetadata(title: title, faviconData: faviconData)
-            self.debouncedSaveHistoryToDisk()
-            self.postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id])
+    /// Only newly captured links qualify for previews after opt-in.
+    var urlPreviewsEnabled: Bool {
+        get { userDefaults.bool(forKey: Self.urlPreviewsDefaultsKey) }
+        set {
+            processingQueue.sync {
+                userDefaults.set(newValue, forKey: Self.urlPreviewsDefaultsKey)
+                guard !newValue else { return }
+                cancelURLPreviews()
+                if removeStoredURLPreviews() { saveHistoryToDisk() }
+            }
+            if !newValue {
+                postNotification(name: .clipboardURLPreviewsDidDisable)
+                postNotification(name: .clipboardHistoryDidChange)
+            }
         }
+    }
+
+    private func cancelURLPreviews() {
+        for task in previewTasks.values { task.cancel() }
+        previewTasks.removeAll()
+        // A new service gets fresh caches. Late completions cannot reach the new session.
+        metadataService = nil
+    }
+
+    private func removeStoredURLPreviews() -> Bool {
+        var changed = false
+        for index in history.indices {
+            let item = history[index]
+            guard item.urlTitle != nil || item.faviconData != nil else { continue }
+            history[index] = ClipboardHistoryItem(
+                id: item.id, content: item.content, type: item.type, timestamp: item.timestamp,
+                preview: item.preview, thumbnail: item.thumbnail, imageWidth: item.imageWidth,
+                imageHeight: item.imageHeight, isPinned: item.isPinned,
+                sourceBundleIdentifier: item.sourceBundleIdentifier, sourceAppName: item.sourceAppName
+            )
+            changed = true
+        }
+        return changed
     }
     
     // MARK: - Private Methods
     
-    /// Called from the monitoring timer queue. `NSPasteboard` must only be read on
-    /// the main thread, so hop there before touching it.
-    private func checkForClipboardChanges() {
-        DispatchQueue.main.async { [weak self] in
-            self?.captureClipboardIfChanged()
-        }
-    }
-
     /// Reads the pasteboard on the main thread, builds a history item, then hands
     /// the history mutation to the serial processing queue.
-    private func captureClipboardIfChanged() {
+    func captureClipboardIfChanged() {
+        guard monitoringTimer != nil else { return }
         let currentChangeCount = pasteboard.changeCount
         guard currentChangeCount != lastObservedChangeCount else { return }
         lastObservedChangeCount = currentChangeCount
@@ -448,8 +489,7 @@ class ClipboardManager: NSObject {
         AppLog.clipboard.debug("Added \(ClipboardLogMetadata.summary(for: itemToAdd), privacy: .public) to clipboard history")
         postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": itemToAdd.id])
 
-        // Resolve URL title + favicon off the main thread; the result updates the item in place.
-        if itemToAdd.type == .url, itemToAdd.urlTitle == nil {
+        if itemToAdd.type == .url, urlPreviewsEnabled {
             enrichURLMetadata(for: itemToAdd)
         }
     }
@@ -457,10 +497,35 @@ class ClipboardManager: NSObject {
     /// Fetches page title and favicon for a `.url` item and stores the result.
     private func enrichURLMetadata(for item: ClipboardHistoryItem) {
         guard let url = URL(string: item.content) else { return }
+        let service = metadataService ?? makeMetadataService()
+        metadataService = service
         let id = item.id
-        Task { [weak self] in
-            guard let metadata = await URLMetadataService.shared.metadata(for: url) else { return }
-            self?.updateURLMetadata(id: id, title: metadata.title, faviconData: metadata.faviconBase64)
+        previewTasks[id] = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let metadata = await service.metadata(for: url)
+            guard !Task.isCancelled else { return }
+            self?.applyURLMetadata(metadata, to: id, from: service)
+        }
+    }
+
+    private func applyURLMetadata(
+        _ metadata: URLMetadataService.Metadata?,
+        to id: UUID,
+        from service: any URLMetadataProviding
+    ) {
+        let didUpdate = processingQueue.sync {
+            guard metadataService === service,
+                  let task = previewTasks.removeValue(forKey: id), !task.isCancelled,
+                  urlPreviewsEnabled, let metadata, metadata.title != nil || metadata.faviconBase64 != nil,
+                  let index = history.firstIndex(where: { $0.id == id }) else { return false }
+            history[index] = history[index].withURLMetadata(
+                title: metadata.title, faviconData: metadata.faviconBase64
+            )
+            debouncedSaveHistoryToDisk()
+            return true
+        }
+        if didUpdate {
+            postNotification(name: .clipboardHistoryDidChange, userInfo: ["itemID": id])
         }
     }
     
@@ -600,6 +665,8 @@ class ClipboardManager: NSObject {
             } else {
                 try store.clear()
             }
+            pendingSaveWorkItem?.cancel()
+            pendingSaveWorkItem = nil
         } catch {
             let clipboardError = ClipboardError.persistenceFailed(underlying: error)
             AppLog.clipboard.error("\(clipboardError.localizedDescription, privacy: .public)")
@@ -619,7 +686,8 @@ class ClipboardManager: NSObject {
         }
         let loaded = result.items
         history = applyingRetentionIfAllowed(to: loaded)
-        if history.count != loaded.count {
+        let removedPreviews = !urlPreviewsEnabled && removeStoredURLPreviews()
+        if removedPreviews || history.count != loaded.count {
             saveHistoryToDisk()
         }
     }
@@ -646,4 +714,8 @@ class ClipboardManager: NSObject {
             DispatchQueue.main.async(execute: post)
         }
     }
+}
+
+extension Notification.Name {
+    static let clipboardURLPreviewsDidDisable = Notification.Name("ClipboardURLPreviewsDidDisable")
 }

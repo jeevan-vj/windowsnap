@@ -1,4 +1,5 @@
 import Cocoa
+import WindowSnapCore
 
 /// Workspace arrangements management window
 class WorkspaceArrangementsWindow: NSWindow {

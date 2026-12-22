@@ -1,6 +1,7 @@
 import AppKit
 @testable import WindowSnap
 import XCTest
+import WindowSnapClipboard
 
 final class ClipboardHistoryUIPolishTests: XCTestCase {
     func testThemeUsesCompactStableClipboardRows() {

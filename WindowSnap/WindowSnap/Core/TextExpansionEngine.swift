@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Carbon
+import WindowSnapExpansion
 
 /// Engine that performs text expansion by replacing triggers with configured text
 final class TextExpansionEngine {

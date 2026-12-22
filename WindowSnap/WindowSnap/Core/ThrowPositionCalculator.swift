@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import WindowSnapCore
 
 /// Represents a position option in the window throw interface
 struct ThrowPosition {
@@ -42,7 +43,6 @@ class ThrowPositionCalculator {
     /// Generate all throw positions for the given screen
     func calculateThrowPositions(for screen: NSScreen) -> [ThrowPosition] {
         let screenFrame = screen.visibleFrame
-        let gridCalculator = GridCalculator()
         
         var positions: [ThrowPosition] = []
         var keyIndex = 1
@@ -57,7 +57,7 @@ class ThrowPositionCalculator {
         ]
         
         for gridPosition in positionOrder {
-            guard let frame = gridCalculator.calculateFrame(for: gridPosition, on: screenFrame) else {
+            guard let frame = GridCalculator.previewFrame(for: gridPosition, in: screenFrame) else {
                 continue
             }
             

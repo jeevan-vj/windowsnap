@@ -1,3 +1,4 @@
+import WindowSnapCapture
 #if !APP_STORE
 import CVirtualDisplay
 #endif

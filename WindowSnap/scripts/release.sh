@@ -104,6 +104,10 @@ main() {
     esac
   done
 
+  if [[ "${WINDOWSNAP_SPARKLE:-0}" == 1 && "$PUBLISH" == true && "$DRAFT" != true ]]; then
+    die "Sparkle releases require --draft so the workflow can verify the appcast before publication"
+  fi
+
   VERSION="$(tr -d '[:space:]' < "$ROOT_DIR/VERSION")"
   [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] || die "Invalid VERSION: $VERSION"
 

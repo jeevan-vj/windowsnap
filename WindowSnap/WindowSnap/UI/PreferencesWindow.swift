@@ -1,5 +1,7 @@
 import AppKit
 import Carbon
+import WindowSnapClipboard
+import WindowSnapCore
 
 private final class SettingsDocumentView: NSView {
     override var isFlipped: Bool { true }
@@ -107,6 +109,7 @@ final class PreferencesWindow: NSWindowController, NSToolbarDelegate {
     private weak var launchAtLoginCheckbox: NSButton?
     private weak var launchAtLoginStatusLabel: NSTextField?
     private weak var clipboardPauseCheckbox: NSButton?
+    private weak var urlPreviewsCheckbox: NSButton?
     private weak var accessibilityStatusLabel: NSTextField?
     private weak var accessibilitySettingsButton: NSButton?
     private weak var textExpanderEnabledCheckbox: NSButton?
@@ -405,7 +408,8 @@ final class PreferencesWindow: NSWindowController, NSToolbarDelegate {
     private func makeClipboardView() -> NSView {
         let (view, stack) = makeScrollableSection(
             title: "Clipboard History",
-            detail: "History stays on this Mac, private password-manager items are excluded, and sensitive-data filtering remains on."
+            detail: "WindowSnap stores history on this Mac. It skips items marked as private and filters "
+                + "common sensitive data patterns."
         )
 
         let retentionRow = horizontalStack()
@@ -432,6 +436,21 @@ final class PreferencesWindow: NSWindowController, NSToolbarDelegate {
         pause.setAccessibilityLabel("Pause clipboard history monitoring")
         stack.addArrangedSubview(pause)
         clipboardPauseCheckbox = pause
+
+        let previews = NSButton(
+            checkboxWithTitle: "Fetch titles and icons for copied web links",
+            target: self,
+            action: #selector(toggleURLPreviews(_:))
+        )
+        previews.state = ClipboardManager.shared.urlPreviewsEnabled ? .on : .off
+        stack.addArrangedSubview(previews)
+        urlPreviewsCheckbox = previews
+        let previewNote = secondaryLabel(
+            "Off by default. When on, WindowSnap contacts websites for new HTTP and HTTPS links in history. "
+                + "Requests include the link path and any query parameters. Turning this off removes saved previews."
+        )
+        stack.addArrangedSubview(previewNote)
+        previewNote.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -64).isActive = true
 
         let clear = NSButton(title: "Clear All History…", target: self, action: #selector(clearClipboardHistory(_:)))
         clear.setAccessibilityLabel("Clear all clipboard history")
@@ -625,6 +644,10 @@ final class PreferencesWindow: NSWindowController, NSToolbarDelegate {
         sender.state == .on ? ClipboardManager.shared.pauseMonitoring() : ClipboardManager.shared.resumeMonitoring()
     }
 
+    @objc private func toggleURLPreviews(_ sender: NSButton) {
+        ClipboardManager.shared.urlPreviewsEnabled = sender.state == .on
+    }
+
     @objc private func clearClipboardHistory(_ sender: NSButton) {
         let alert = NSAlert()
         alert.messageText = "Clear Clipboard History?"
@@ -725,6 +748,7 @@ final class PreferencesWindow: NSWindowController, NSToolbarDelegate {
         refreshTextExpanderControls()
         refreshRegionShareControls()
         clipboardPauseCheckbox?.state = ClipboardManager.shared.isMonitoringPaused ? .on : .off
+        urlPreviewsCheckbox?.state = ClipboardManager.shared.urlPreviewsEnabled ? .on : .off
     }
 
     private func refreshLaunchAtLoginControl() {

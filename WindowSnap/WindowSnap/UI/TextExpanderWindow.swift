@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapExpansion
 
 class TextExpanderWindow: NSWindowController, NSTableViewDelegate, NSTableViewDataSource {
     

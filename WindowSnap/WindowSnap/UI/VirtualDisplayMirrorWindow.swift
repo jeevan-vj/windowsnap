@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import WindowSnapCapture
 
 /// Live preview of the OS-level virtual screen for window sharing and cursor teleport.
 final class VirtualDisplayMirrorWindow: NSWindow {

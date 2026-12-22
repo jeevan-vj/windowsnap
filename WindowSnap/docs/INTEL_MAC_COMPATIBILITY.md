@@ -1,76 +1,29 @@
-# Intel Mac Compatibility Notes
+# Verify Intel and Apple silicon support
 
-## Context
+WindowSnap requires macOS 13 or later. Release bundles must run natively on Intel (`x86_64`) and Apple silicon (`arm64`). Check both architectures before distribution.
 
-WindowSnap is distributed as a macOS app and must run natively on both Apple Silicon and Intel Macs. The correct distribution artifact is a universal app bundle whose executable contains both `arm64` and `x86_64` slices.
+## Build the universal app
 
-## Decisions Made
-
-### Keep Distribution Builds Universal
-
-`scripts/build_bundle.sh` now delegates to `scripts/build-universal-bundle.sh`.
-
-Reason: older scripts and release helpers call `build_bundle.sh`. Leaving it as a current-host build path made it easy to accidentally ship an Apple-Silicon-only app from an Apple Silicon machine. Delegating keeps backward compatibility for callers while making the safer universal build the default.
-
-### Build From the Package Root
-
-`scripts/build-universal.sh` now changes directory to the package root before running `swift build`.
-
-Reason: the script computes `ROOT_DIR`, but SwiftPM commands previously depended on the caller's current directory. Running the script from the repository root, another script, or CI could fail or build from the wrong location. Building from `ROOT_DIR` makes the script location-independent.
-
-### Make Sparkle Optional at Compile Time
-
-`WindowSnap/Core/UpdateManager.swift` guards Sparkle usage with `#if canImport(Sparkle)`.
-
-Reason: `UpdateManager.swift` imports Sparkle, but the current SwiftPM manifest does not declare a Sparkle dependency. That caused `swift build --arch x86_64` to fail with `no such module 'Sparkle'`. The guard keeps the app compiling on both architectures when Sparkle is not linked. If Sparkle is added to `Package.swift` later, the same code path enables the updater automatically.
-
-## Verification Commands
-
-Run from the repository root:
-
-```bash
-swift build --package-path WindowSnap -c release --arch x86_64 --product WindowSnap
-```
-
-Expected result: build completes successfully. Existing Swift 6 concurrency/deprecation warnings may appear, but there should be no `no such module 'Sparkle'` error.
-
-Build the release-style universal bundle:
+Run the bundle builder from the repository root. It builds each architecture from the Swift package root and combines the executables with `lipo`.
 
 ```bash
 WindowSnap/scripts/build-universal-bundle.sh
+app=WindowSnap/dist/WindowSnap.app/Contents
+lipo "$app/MacOS/WindowSnap" -verify_arch arm64 &&
+  lipo "$app/MacOS/WindowSnap" -verify_arch x86_64
 ```
 
-Verify the installed or built app has both architecture slices:
+Check each architecture separately. The command pair exits with status zero only if the executable contains both architectures. `scripts/build_bundle.sh` delegates to the same universal builder.
+
+## Check a Sparkle build
+
+Follow the [updater setup](../AUTO_UPDATE_QUICKSTART.md) to build with `WINDOWSNAP_SPARKLE=1` and `SPARKLE_PUBLIC_KEY`. The Swift package defines `ENABLE_SPARKLE` only for opted-in builds outside the Mac App Store.
+
+Verify the embedded framework in the same shell:
 
 ```bash
-lipo -info WindowSnap/dist/WindowSnap.app/Contents/MacOS/WindowSnap
+lipo "$app/Frameworks/Sparkle.framework/Sparkle" -verify_arch arm64 &&
+  lipo "$app/Frameworks/Sparkle.framework/Sparkle" -verify_arch x86_64
 ```
 
-Expected output includes:
-
-```text
-x86_64 arm64
-```
-
-## Install And Run Locally
-
-After building:
-
-```bash
-ditto WindowSnap/dist/WindowSnap.app /Applications/WindowSnap.app
-open /Applications/WindowSnap.app
-```
-
-If replacing an existing install, remove the old app first:
-
-```bash
-rm -rf /Applications/WindowSnap.app
-ditto WindowSnap/dist/WindowSnap.app /Applications/WindowSnap.app
-```
-
-## Notes For Future Agents
-
-- Do not reintroduce a single-architecture distribution path unless it is clearly named as such.
-- Keep `build_bundle.sh` as a compatibility entrypoint for existing docs and release scripts.
-- If Sparkle is properly added to `Package.swift`, preserve Intel verification before removing any `canImport(Sparkle)` fallback.
-- The generated app in `WindowSnap/dist` and SwiftPM outputs in `WindowSnap/.build` are build artifacts; avoid committing them unless release policy changes.
+The [release pipeline](../../DISTRIBUTION_GUIDE.md) checks both executable slices for framework linkage and the bundle runpath. It also checks the framework and its helpers in the staged app, ZIP and disk image. Test launch and update installation on both processor families before distribution.

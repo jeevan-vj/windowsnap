@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import WindowSnapCapture
 
 /// Creates and releases a single OS-level virtual display.
 protocol VirtualDisplayCreating: AnyObject {

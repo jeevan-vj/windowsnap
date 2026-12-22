@@ -1,23 +1,38 @@
 import Foundation
 import AppKit
+import WindowSnapCapture
 
 @MainActor
 final class RegionShareController: NSObject {
 
-    static let shared = RegionShareController()
+    static let shared = RegionShareController(manager: .shared)
 
+    enum Selection: Equatable {
+        case region, reselectRegion, newZone, editZone(UUID)
+    }
+
+    private let manager: RegionShareManager
+    private let requestPermission: (@escaping (Bool) -> Void) -> Void
+    private(set) var selection: Selection?
     private var selectionWindows: [RegionSelectionOverlayWindow] = []
-    private var didHandleSelection = false
     private var mirrorWindow: RegionMirrorWindow?
     private var virtualCameraCaptureEngine: RegionCaptureEngine?
     private var wantsVirtualCameraCapture = false
     private var virtualCameraGeneration = 0
     private var pendingPresentationMode: RegionSharePresentationMode = .floatingMirror
+    private var pendingWantsMirror = true
     private var regionBeforeReselection: ShareRegion?
-    private var isReselecting = false
     private var shouldRestoreMirrorOnCancel = false
 
-    private override init() {
+    // Screen Zones: multiple persistent named regions, each with its own mirror window.
+    private var zoneWindows: [UUID: RegionMirrorWindow] = [:]
+
+    init(
+        manager: RegionShareManager,
+        requestPermission: @escaping (@escaping (Bool) -> Void) -> Void = ScreenRecordingPermissions.checkPermissionsWithAlert
+    ) {
+        self.manager = manager
+        self.requestPermission = requestPermission
         super.init()
         setupNotifications()
     }
@@ -29,6 +44,16 @@ final class RegionShareController: NSObject {
             name: NSWindow.willCloseNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(displaysChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+    }
+
+    @objc private func displaysChanged() {
+        restoreOpenZonesIfNeeded()
     }
 
     @objc private func mirrorWindowDidClose(_ notification: Notification) {
@@ -50,12 +75,14 @@ final class RegionShareController: NSObject {
         RegionFrameHub.shared.prepare()
         VirtualCameraExtensionManager.shared.activate()
 
-        if let existingRegion = RegionShareManager.shared.currentRegion,
-           RegionShareManager.shared.isDisplayValid(existingRegion.displayID) {
+        if let existingRegion = manager.currentRegion,
+           manager.isDisplayValid(existingRegion.displayID) {
             startVirtualCameraCapture(for: existingRegion)
         } else {
-            RegionShareManager.shared.clearRegion()
+            manager.clearRegion()
             pendingPresentationMode = .virtualDisplayWindow
+            // Camera-only share: don't pop a visible mirror window after selection.
+            pendingWantsMirror = false
             startRegionSelection()
         }
     }
@@ -67,6 +94,7 @@ final class RegionShareController: NSObject {
 
     private func showRegionShare(mode: RegionSharePresentationMode) {
         pendingPresentationMode = mode
+        pendingWantsMirror = true
         if let existingMirror = mirrorWindow {
             existingMirror.updatePresentationMode(mode)
             if existingMirror.isVisible {
@@ -75,12 +103,12 @@ final class RegionShareController: NSObject {
             }
         }
 
-        if let existingRegion = RegionShareManager.shared.currentRegion {
-            if RegionShareManager.shared.isDisplayValid(existingRegion.displayID) {
+        if let existingRegion = manager.currentRegion {
+            if manager.isDisplayValid(existingRegion.displayID) {
                 startMirrorWithRegion(existingRegion, mode: mode)
             } else {
                 AppLog.regionShare.notice("Saved region display is unavailable; starting a new selection")
-                RegionShareManager.shared.clearRegion()
+                manager.clearRegion()
                 startRegionSelection()
             }
         } else {
@@ -89,28 +117,44 @@ final class RegionShareController: NSObject {
     }
 
     func startRegionSelection() {
-        if ScreenRecordingPermissions.hasPermissions() {
-            showSelectionOverlay()
-        } else {
-            ScreenRecordingPermissions.checkPermissionsWithAlert { [weak self] hasPermission in
-                if hasPermission {
-                    self?.showSelectionOverlay()
-                } else {
-                    AppLog.permissions.notice("Screen recording permission is not granted")
-                    RegionShareManager.shared.setState(.idle)
-                }
-            }
-        }
+        requestSelection(.region)
     }
 
     func selectNewRegion() {
-        regionBeforeReselection = RegionShareManager.shared.currentRegion
-        isReselecting = true
-        shouldRestoreMirrorOnCancel = mirrorWindow != nil
-        mirrorWindow?.stopCapture()
-        mirrorWindow?.orderOut(nil)
-        stopVirtualCameraCapture()
-        startRegionSelection()
+        requestSelection(.reselectRegion)
+    }
+
+    private func requestSelection(_ target: Selection) {
+        guard selection == nil else { return }
+        selection = target
+        requestPermission { [weak self] granted in
+            guard let self, self.selection == target else { return }
+            guard granted else {
+                self.selection = nil
+                AppLog.permissions.notice("Screen recording permission is not granted")
+                return
+            }
+            // Leave existing windows and streams untouched until the grant is confirmed.
+            switch target {
+            case .reselectRegion:
+                self.regionBeforeReselection = self.manager.currentRegion
+                self.pendingWantsMirror = self.mirrorWindow != nil
+                self.shouldRestoreMirrorOnCancel = self.mirrorWindow != nil
+                self.mirrorWindow?.stopCapture()
+                self.mirrorWindow?.orderOut(nil)
+                self.stopVirtualCameraCapture()
+            case .editZone(let id):
+                guard self.manager.zone(id: id) != nil else {
+                    self.selection = nil
+                    return
+                }
+                self.zoneWindows[id]?.stopCapture()
+                self.zoneWindows[id]?.orderOut(nil)
+            case .region, .newZone:
+                break
+            }
+            self.showSelectionOverlay()
+        }
     }
 
     func closeMirrorWindow() {
@@ -126,13 +170,12 @@ final class RegionShareController: NSObject {
     }
 
     private func showSelectionOverlay() {
-        if !selectionWindows.isEmpty {
-            closeSelectionOverlay()
+        let displays = manager.getAllDisplays()
+        guard !displays.isEmpty else {
+            regionSelectionDidCancel()
+            return
         }
-        didHandleSelection = false
-
-        let displays = RegionShareManager.shared.getAllDisplays()
-        RegionShareManager.shared.setState(.selecting)
+        manager.setState(.selecting)
 
         for displayID in displays {
             let overlay = RegionSelectionOverlayWindow(displayID: displayID)
@@ -142,7 +185,7 @@ final class RegionShareController: NSObject {
         }
 
         // Make the overlay on the display under the cursor key so it receives ESC/focus.
-        let keyDisplay = RegionShareManager.shared.getDisplayUnderCursor() ?? CGMainDisplayID()
+        let keyDisplay = manager.getDisplayUnderCursor() ?? CGMainDisplayID()
         if let keyOverlay = selectionWindows.first(where: { $0.displayID == keyDisplay }) ?? selectionWindows.first {
             keyOverlay.makeKeyAndOrderFront(nil)
         }
@@ -154,12 +197,12 @@ final class RegionShareController: NSObject {
         if ScreenRecordingPermissions.hasPermissions() {
             createAndShowMirrorWindow(for: region, mode: mode)
         } else {
-            ScreenRecordingPermissions.checkPermissionsWithAlert { [weak self] hasPermission in
+            requestPermission { [weak self] hasPermission in
                 if hasPermission {
                     self?.createAndShowMirrorWindow(for: region, mode: mode)
                 } else {
                     AppLog.permissions.notice("Screen recording permission is not granted")
-                    RegionShareManager.shared.setState(.idle)
+                    self?.manager.setState(.idle)
                 }
             }
         }
@@ -184,19 +227,19 @@ final class RegionShareController: NSObject {
     private func startVirtualCameraCapture(for region: ShareRegion) {
         guard wantsVirtualCameraCapture else { return }
 
-        guard let displayBounds = RegionShareManager.shared.getDisplayBounds(for: region.displayID) else {
-            RegionShareManager.shared.clearRegion()
+        guard let displayBounds = manager.getDisplayBounds(for: region.displayID) else {
+            manager.clearRegion()
             RegionFrameHub.shared.markInactive()
             return
         }
 
         if !ScreenRecordingPermissions.hasPermissions() {
-            ScreenRecordingPermissions.checkPermissionsWithAlert { [weak self] hasPermission in
+            requestPermission { [weak self] hasPermission in
                 if hasPermission {
                     self?.startVirtualCameraCapture(for: region)
                 } else {
                     RegionFrameHub.shared.markInactive()
-                    RegionShareManager.shared.setState(.idle)
+                    self?.manager.setState(.idle)
                 }
             }
             return
@@ -210,12 +253,13 @@ final class RegionShareController: NSObject {
         oldEngine?.requestStop()
 
         let engine = RegionCaptureEngine(displayID: region.displayID, cropRect: absoluteRect, frameRate: 30)
-        engine.frameSink = RegionFrameHub.shared
+        engine.frameSink = RegionFrameHub.shared.beginSession()
         virtualCameraCaptureEngine = engine
 
         Task { [weak self] in
-            guard let controller = self else { return }
             await oldEngine?.stopCapture()
+            guard let controller = self, controller.virtualCameraGeneration == generation,
+                  controller.wantsVirtualCameraCapture, controller.virtualCameraCaptureEngine === engine else { return }
 
             do {
                 try await engine.startCapture()
@@ -227,7 +271,7 @@ final class RegionShareController: NSObject {
                         Task { await engine.stopCapture() }
                         return
                     }
-                    RegionShareManager.shared.setState(.streaming)
+                    controller.manager.setState(.streaming)
                 }
             } catch {
                 await MainActor.run {
@@ -237,7 +281,7 @@ final class RegionShareController: NSObject {
                     }
                     guard controller.virtualCameraGeneration == generation else { return }
                     RegionFrameHub.shared.markInactive()
-                    RegionShareManager.shared.setState(.idle)
+                    controller.manager.setState(.idle)
                     AppLog.regionShare.error("Failed to start virtual camera capture: \(error.localizedDescription, privacy: .public)")
                 }
             }
@@ -254,28 +298,28 @@ final class RegionShareController: NSObject {
         engine.frameSink = nil
         engine.requestStop()
         virtualCameraCaptureEngine = nil
+        RegionFrameHub.shared.markInactive()
         Task {
             await engine.stopCapture()
-            RegionFrameHub.shared.markInactive()
         }
     }
 
     func recoverVirtualCameraAfterWake() {
         guard wantsVirtualCameraCapture,
-              let region = RegionShareManager.shared.currentRegion else { return }
+              let region = manager.currentRegion else { return }
 
         // Wake is not a user action: never prompt or show permission UI here.
         guard ScreenRecordingPermissions.hasPermissions() else {
             ScreenRecordingPermissions.logDiagnostics(reason: "virtual camera wake without grant")
             stopVirtualCameraShare()
-            RegionShareManager.shared.setState(.idle)
+            manager.setState(.idle)
             return
         }
 
-        if RegionShareManager.shared.isDisplayValid(region.displayID) {
+        if manager.isDisplayValid(region.displayID) {
             startVirtualCameraCapture(for: region)
         } else {
-            RegionShareManager.shared.clearRegion()
+            manager.clearRegion()
             stopVirtualCameraShare()
         }
     }
@@ -283,6 +327,139 @@ final class RegionShareController: NSObject {
     private func bringMirrorWindowToFront() {
         mirrorWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Screen Zones
+
+    /// Starts selecting the area for a brand-new zone.
+    func addZone() {
+        requestSelection(.newZone)
+    }
+
+    /// Re-selects the capture area of an existing zone (may move it to another display).
+    func reselectZoneArea(_ id: UUID) {
+        guard manager.zone(id: id) != nil else { return }
+        requestSelection(.editZone(id))
+    }
+
+    /// Tracks live windows. The saved flag records intent across display disconnects.
+    func isZoneOpen(_ id: UUID) -> Bool {
+        zoneWindows[id] != nil
+    }
+
+    func showZone(_ id: UUID) {
+        guard let zone = manager.zone(id: id) else { return }
+        guard manager.isDisplayValid(zone.displayID) else {
+            closeZoneWindow(id)
+            AppLog.regionShare.notice("Zone display is unavailable; cannot show zone")
+            return
+        }
+        requestPermission { [weak self] granted in
+            guard let self, granted, let current = self.manager.zone(id: id),
+                  self.manager.isDisplayValid(current.displayID) else { return }
+            self.presentZoneWindow(current)
+        }
+    }
+
+    private func closeZoneWindow(_ id: UUID) {
+        // Remove ownership first so windowWillClose preserves restore intent.
+        zoneWindows.removeValue(forKey: id)?.close()
+    }
+
+    func hideZone(_ id: UUID) {
+        closeZoneWindow(id)
+        manager.setZoneOpen(id: id, isOpen: false)
+    }
+
+    func removeZone(_ id: UUID) {
+        hideZone(id)
+        manager.removeZone(id: id)
+    }
+
+    func renameZone(_ id: UUID, to name: String) {
+        manager.renameZone(id: id, name: name)
+        zoneWindows[id]?.updateTitle(name)
+    }
+
+    func showAllZones() {
+        requestPermission { [weak self] granted in
+            guard let self, granted else { return }
+            for zone in self.manager.zones where self.manager.isDisplayValid(zone.displayID) {
+                self.presentZoneWindow(zone)
+            }
+        }
+    }
+
+    func hideAllZones() {
+        for id in Array(zoneWindows.keys) {
+            closeZoneWindow(id)
+        }
+        manager.markAllZonesClosed()
+    }
+
+    /// Restores only missing windows or failed captures, without taking focus.
+    func restoreOpenZonesIfNeeded() {
+        guard manager.zones.contains(where: { $0.isOpen }) else { return }
+        let displays = ScreenRecordingPermissions.hasPermissions() ? Set(manager.getAllDisplays()) : []
+        for zone in manager.zones where zone.isOpen && selection != .editZone(zone.id) {
+            guard displays.contains(zone.displayID) else {
+                closeZoneWindow(zone.id)
+                continue
+            }
+            presentZoneWindow(zone, restoring: true)
+        }
+    }
+
+    private func presentZoneWindow(_ zone: ShareRegion, restoring: Bool = false) {
+        let window: RegionMirrorWindow
+        if let existing = zoneWindows[zone.id] {
+            window = existing
+            window.updateRegion(zone)
+        } else {
+            window = RegionMirrorWindow(region: zone, presentationMode: .virtualDisplayWindow, title: zone.name)
+            window.zoneID = zone.id
+            window.mirrorDelegate = self
+            zoneWindows[zone.id] = window
+            if restoring { window.orderBack(nil) }
+        }
+        if !restoring {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        window.startCapture(restoring: restoring)
+        manager.setZoneOpen(id: zone.id, isOpen: true)
+    }
+
+    private func nextZoneName() -> String {
+        let existing = Set(manager.zones.map { $0.name })
+        var index = manager.zones.count + 1
+        var candidate = "Zone \(index)"
+        while existing.contains(candidate) {
+            index += 1
+            candidate = "Zone \(index)"
+        }
+        return candidate
+    }
+
+    private func handleZoneSelectionComplete(editingID: UUID?, displayID: CGDirectDisplayID, normalizedRect: CGRect) {
+        if let editingID {
+            guard let existing = manager.zone(id: editingID) else {
+                manager.setState(.idle)
+                return
+            }
+            let updated = existing.withUpdatedGeometry(displayID: displayID, normalizedRect: normalizedRect)
+            manager.updateZone(updated)
+            presentZoneWindow(updated)
+        } else {
+            let zone = ShareRegion(
+                displayID: displayID,
+                normalizedRect: normalizedRect,
+                name: nextZoneName(),
+                isOpen: true
+            )
+            manager.addZone(zone)
+            presentZoneWindow(zone)
+        }
     }
 
     func registerShortcut(with shortcutManager: ShortcutManager) {
@@ -304,59 +481,99 @@ final class RegionShareController: NSObject {
 
 extension RegionShareController: RegionSelectionDelegate {
     func regionSelectionDidComplete(displayID: CGDirectDisplayID, rect: CGRect) {
-        guard !didHandleSelection else { return }
-        didHandleSelection = true
+        guard let selection else { return }
+        self.selection = nil
         closeSelectionOverlay()
 
-        guard let displayBounds = RegionShareManager.shared.getDisplayBounds(for: displayID) else {
+        guard let displayBounds = manager.getDisplayBounds(for: displayID) else {
             AppLog.regionShare.error("Could not get display bounds for selection")
-            abortSelectionWithoutNewRegion()
+            abortSelectionWithoutNewRegion(selection)
             return
         }
 
         let boundedRect = rect.intersection(displayBounds)
         guard boundedRect.width >= 50 && boundedRect.height >= 50 else {
-            abortSelectionWithoutNewRegion()
+            abortSelectionWithoutNewRegion(selection)
             return
         }
 
         let normalizedRect = ShareRegion.normalizedRect(from: boundedRect, in: displayBounds)
+
+        switch selection {
+        case .newZone:
+            handleZoneSelectionComplete(editingID: nil, displayID: displayID, normalizedRect: normalizedRect)
+            return
+        case .editZone(let id):
+            handleZoneSelectionComplete(editingID: id, displayID: displayID, normalizedRect: normalizedRect)
+            return
+        case .region, .reselectRegion:
+            break
+        }
+
         let region = ShareRegion(displayID: displayID, normalizedRect: normalizedRect)
 
-        isReselecting = false
         regionBeforeReselection = nil
         shouldRestoreMirrorOnCancel = false
-        RegionShareManager.shared.setRegion(region)
-        createAndShowMirrorWindow(for: region, mode: pendingPresentationMode)
+        manager.setRegion(region)
+        if pendingWantsMirror {
+            createAndShowMirrorWindow(for: region, mode: pendingPresentationMode)
+        }
         if wantsVirtualCameraCapture {
             startVirtualCameraCapture(for: region)
         }
     }
 
     func regionSelectionDidCancel() {
-        guard !didHandleSelection else { return }
-        didHandleSelection = true
+        guard let selection else { return }
+        self.selection = nil
         closeSelectionOverlay()
-        abortSelectionWithoutNewRegion()
+        abortSelectionWithoutNewRegion(selection)
         AppLog.regionShare.info("Region selection cancelled")
     }
 
-    private func abortSelectionWithoutNewRegion() {
-        if isReselecting, let previous = regionBeforeReselection {
-            RegionShareManager.shared.setRegion(previous)
+    private func abortSelectionWithoutNewRegion(_ selection: Selection) {
+        manager.setState(.idle)
+        if case .editZone(let id) = selection, let zone = manager.zone(id: id), isZoneOpen(id) {
+            if manager.isDisplayValid(zone.displayID), ScreenRecordingPermissions.hasPermissions() {
+                presentZoneWindow(zone)
+            } else {
+                closeZoneWindow(id)
+            }
+            return
+        }
+
+        if selection == .reselectRegion, let previous = regionBeforeReselection {
+            manager.setRegion(previous)
             if shouldRestoreMirrorOnCancel {
                 createAndShowMirrorWindow(for: previous, mode: pendingPresentationMode)
             }
             if wantsVirtualCameraCapture {
                 startVirtualCameraCapture(for: previous)
             }
-            RegionShareManager.shared.setState(wantsVirtualCameraCapture ? .streaming : .idle)
-        } else {
-            RegionShareManager.shared.setState(.idle)
         }
 
-        isReselecting = false
         regionBeforeReselection = nil
         shouldRestoreMirrorOnCancel = false
+    }
+}
+
+extension RegionShareController: RegionMirrorWindowDelegate {
+    func mirrorWindow(_ window: RegionMirrorWindow, didPersistFrame frame: CGRect) {
+        guard let id = window.zoneID else { return }
+        manager.updateZoneMirrorFrame(id: id, frame: frame)
+    }
+
+    func mirrorWindowDidRequestNewRegion(_ window: RegionMirrorWindow) {
+        guard let id = window.zoneID else { return }
+        reselectZoneArea(id)
+    }
+
+    func mirrorWindowWillClose(_ window: RegionMirrorWindow) {
+        guard let id = window.zoneID else { return }
+        // User closed the window directly (red button): forget it and remember it's closed.
+        if zoneWindows[id] === window {
+            zoneWindows[id] = nil
+            manager.setZoneOpen(id: id, isOpen: false)
+        }
     }
 }

@@ -1,25 +1,39 @@
 import AppKit
 import Foundation
+import WindowSnapCapture
+
+/// Lets an owner (e.g. the Screen Zones controller) manage multiple mirror windows,
+/// each persisting its own frame and reselection target. When unset, the window
+/// falls back to the single-region `RegionShareManager`/`RegionShareController` behaviour.
+@MainActor
+protocol RegionMirrorWindowDelegate: AnyObject {
+    func mirrorWindow(_ window: RegionMirrorWindow, didPersistFrame frame: CGRect)
+    func mirrorWindowDidRequestNewRegion(_ window: RegionMirrorWindow)
+    func mirrorWindowWillClose(_ window: RegionMirrorWindow)
+}
 
 @MainActor
 final class RegionMirrorWindow: NSWindow {
+
+    /// Non-nil when this window represents a saved Screen Zone.
+    var zoneID: UUID?
+    weak var mirrorDelegate: RegionMirrorWindowDelegate?
 
     private var captureEngine: RegionCaptureEngine?
     private var imageView: NSImageView?
     private var region: ShareRegion
     private var presentationMode: RegionSharePresentationMode
-    private var isCapturing = false
-    private var isStartingCapture = false
-    private var isStopping = false
-    private var wantsCapture = false
-    private var captureGeneration = 0
+    private var customTitle: String?
+    private var pendingStop: Task<Void, Never>?
+    private var isPassiveStart = false
 
     private let minWindowSize = CGSize(width: 320, height: 180)
     private let defaultWindowSize = CGSize(width: 960, height: 540)
 
-    init(region: ShareRegion, presentationMode: RegionSharePresentationMode = .floatingMirror) {
+    init(region: ShareRegion, presentationMode: RegionSharePresentationMode = .floatingMirror, title: String? = nil) {
         self.region = region
         self.presentationMode = presentationMode
+        self.customTitle = (title?.isEmpty == false) ? title : nil
 
         let initialFrame: CGRect
         if let savedFrame = region.lastMirrorWindowFrame {
@@ -53,8 +67,13 @@ final class RegionMirrorWindow: NSWindow {
         setupToolbar()
     }
 
+    func updateTitle(_ newTitle: String) {
+        customTitle = newTitle.isEmpty ? nil : newTitle
+        title = customTitle ?? presentationMode.windowTitle
+    }
+
     private func applyPresentationMode() {
-        title = presentationMode.windowTitle
+        title = customTitle ?? presentationMode.windowTitle
 
         switch presentationMode {
         case .floatingMirror:
@@ -85,7 +104,11 @@ final class RegionMirrorWindow: NSWindow {
     }
 
     @objc private func selectNewRegionClicked() {
-        RegionShareController.shared.selectNewRegion()
+        if let mirrorDelegate {
+            mirrorDelegate.mirrorWindowDidRequestNewRegion(self)
+        } else {
+            RegionShareController.shared.selectNewRegion()
+        }
     }
 
     private func setupImageView() {
@@ -123,23 +146,16 @@ final class RegionMirrorWindow: NSWindow {
         contentView?.subviews.first(where: { $0.tag == 999 })?.removeFromSuperview()
     }
 
-    func startCapture() {
+    func startCapture(restoring: Bool = false) {
+        guard captureEngine == nil else { return }
         guard let displayBounds = RegionShareManager.shared.getDisplayBounds(for: region.displayID) else {
             AppLog.regionShare.error("Could not get display bounds")
             RegionShareManager.shared.setState(.idle)
             return
         }
 
-        wantsCapture = true
-        captureGeneration += 1
-        let generation = captureGeneration
-        isStartingCapture = true
-        isStopping = false
-
-        let previousEngine = captureEngine
-        previousEngine?.delegate = nil
-        previousEngine?.requestStop()
-
+        isPassiveStart = restoring
+        let previousStop = pendingStop
         let absoluteRect = region.absoluteRect(for: displayBounds)
         let newEngine = RegionCaptureEngine(
             displayID: region.displayID,
@@ -150,73 +166,35 @@ final class RegionMirrorWindow: NSWindow {
         newEngine.delegate = self
 
         Task { [weak self] in
-            await previousEngine?.stopCapture()
-            guard let self else {
-                await newEngine.stopCapture()
-                return
-            }
-
+            await previousStop?.value
+            guard self?.captureEngine === newEngine else { return }
             do {
                 try await newEngine.startCapture()
-                await MainActor.run {
-                    guard self.captureGeneration == generation, self.wantsCapture else {
-                        Task { await newEngine.stopCapture() }
-                        return
-                    }
-                    self.isCapturing = true
-                    self.isStartingCapture = false
-                    RegionShareManager.shared.setState(.streaming)
+                guard self?.captureEngine === newEngine else {
+                    await newEngine.stopCapture()
+                    return
                 }
+                RegionShareManager.shared.setState(.streaming)
             } catch {
-                await MainActor.run {
-                    self.isStartingCapture = false
-                    if self.captureEngine === newEngine {
-                        self.captureEngine = nil
-                    }
-                    guard self.captureGeneration == generation else { return }
-                    RegionShareManager.shared.setState(.idle)
-                    AppLog.regionShare.error("Failed to start capture: \(error.localizedDescription, privacy: .public)")
-                    self.showCaptureError(error)
-                }
+                self?.captureEngine(newEngine, didFailWithError: error)
             }
         }
     }
 
     func stopCapture() {
-        wantsCapture = false
-        captureGeneration += 1
-        let generation = captureGeneration
-        isStopping = true
-
-        captureEngine?.delegate = nil
-        captureEngine?.requestStop()
-        let engineAtStop = captureEngine
-
-        guard isCapturing || isStartingCapture else {
-            captureEngine = nil
-            isStopping = false
-            RegionShareManager.shared.setState(.idle)
-            return
+        guard let engine = captureEngine else { return }
+        captureEngine = nil
+        engine.requestStop()
+        let previousStop = pendingStop
+        pendingStop = Task {
+            await previousStop?.value
+            await engine.stopCapture()
         }
-
-        Task { [weak self] in
-            await engineAtStop?.stopCapture()
-            await MainActor.run {
-                guard let self, self.captureGeneration == generation else { return }
-                if self.captureEngine === engineAtStop {
-                    self.captureEngine = nil
-                }
-                self.isCapturing = false
-                self.isStartingCapture = false
-                self.isStopping = false
-                if !self.wantsCapture {
-                    RegionShareManager.shared.setState(.idle)
-                }
-            }
-        }
+        RegionShareManager.shared.setState(.idle)
     }
 
     func updateRegion(_ newRegion: ShareRegion) {
+        if region.displayID != newRegion.displayID { stopCapture() }
         self.region = newRegion
         updateContentAspectRatio()
 
@@ -248,23 +226,35 @@ final class RegionMirrorWindow: NSWindow {
 
 extension RegionMirrorWindow: NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
-        captureEngine?.delegate = nil
         stopCapture()
-        RegionShareManager.shared.updateMirrorWindowFrame(frame)
+        if let mirrorDelegate {
+            mirrorDelegate.mirrorWindow(self, didPersistFrame: frame)
+            mirrorDelegate.mirrorWindowWillClose(self)
+        } else {
+            RegionShareManager.shared.updateMirrorWindowFrame(frame)
+        }
     }
 
     func windowDidResize(_ notification: Notification) {
-        RegionShareManager.shared.updateMirrorWindowFrame(frame)
+        persistFrame()
     }
 
     func windowDidMove(_ notification: Notification) {
-        RegionShareManager.shared.updateMirrorWindowFrame(frame)
+        persistFrame()
+    }
+
+    private func persistFrame() {
+        if let mirrorDelegate {
+            mirrorDelegate.mirrorWindow(self, didPersistFrame: frame)
+        } else {
+            RegionShareManager.shared.updateMirrorWindowFrame(frame)
+        }
     }
 }
 
-extension RegionMirrorWindow: @preconcurrency RegionCaptureDelegate {
+extension RegionMirrorWindow: RegionCaptureDelegate {
     func captureEngine(_ engine: RegionCaptureEngine, didOutputFrame image: CGImage) {
-        guard engine === captureEngine, !isStopping, isVisible, imageView != nil else { return }
+        guard engine === captureEngine, isVisible, imageView != nil else { return }
         removePlaceholder()
 
         let nsImage = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
@@ -273,11 +263,15 @@ extension RegionMirrorWindow: @preconcurrency RegionCaptureDelegate {
 
     func captureEngine(_ engine: RegionCaptureEngine, didFailWithError error: Error) {
         guard engine === captureEngine else { return }
-        if isStopping || !isVisible { return }
-        isCapturing = false
-        isStartingCapture = false
-        RegionShareManager.shared.setState(.idle)
-        showCaptureError(error)
+        stopCapture()
+        AppLog.regionShare.error("Capture failed: \(error.localizedDescription, privacy: .public)")
+        imageView?.image = nil
+        removePlaceholder()
+        addPlaceholderContent()
+        if let label = contentView?.subviews.first(where: { $0.tag == 999 }) as? NSTextField {
+            label.stringValue = error.localizedDescription
+        }
+        if !isPassiveStart && isVisible { showCaptureError(error) }
     }
 }
 

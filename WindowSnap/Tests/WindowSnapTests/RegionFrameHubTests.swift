@@ -110,6 +110,27 @@ final class RegionFrameHubTests: XCTestCase {
         }
     }
 
+    func testRetiredSessionCannotReplaceNewFrameOrInactivePlaceholder() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let hub = RegionFrameHub(directory: directory)
+        let frame = try makePixelBuffer(width: 64, height: 36, fill: 90)
+        let old = hub.beginSession()
+        old.regionCaptureDidOutputFrame(frame, presentationTime: CMTime(value: 30, timescale: 30))
+        let initial = try XCTUnwrap(hub.currentMetadata)
+        let current = hub.beginSession()
+        current.regionCaptureDidOutputFrame(frame, presentationTime: .zero)
+        let replacement = try XCTUnwrap(hub.currentMetadata)
+        XCTAssertGreaterThan(replacement.sequence, initial.sequence)
+        XCTAssertEqual(replacement.presentationTimeSeconds, 0)
+        XCTAssertFalse(replacement.isPlaceholder)
+        old.regionCaptureDidOutputFrame(frame, presentationTime: CMTime(value: 60, timescale: 30))
+        XCTAssertEqual(hub.currentMetadata, replacement)
+        hub.markInactive()
+        current.regionCaptureDidOutputFrame(frame, presentationTime: CMTime(value: 90, timescale: 30))
+        XCTAssertEqual(hub.currentMetadata?.isPlaceholder, true)
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)

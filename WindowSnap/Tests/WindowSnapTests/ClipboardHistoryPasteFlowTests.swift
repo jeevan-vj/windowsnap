@@ -1,127 +1,194 @@
+import WindowSnapClipboard
 import XCTest
 @testable import WindowSnap
 
-/// Property-based coverage for the clipboard "paste at cursor" flow.
-///
-/// These guard the two pure cores extracted from `ClipboardHistoryPasteCoordinator`:
-/// the step ordering (`ClipboardHistoryPastePlanner`) and the activation timing
-/// gate (`ClipboardPasteGate`) that fixes the bug where a selected item was copied
-/// to the clipboard but never pasted into the previous app.
 final class ClipboardHistoryPasteFlowTests: XCTestCase {
+    @MainActor
+    func testMissingTargetCopiesAndCancelsEarlierPaste() throws {
+        let system = FakePasteEnvironment()
+        let executor = ClipboardPasteExecutor(environment: system)
+        system.frontmostApplication = 1
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let settle = try XCTUnwrap(system.timer)
+        executor.copyAndPaste(item: system.item, previousApp: nil)
+        settle()
 
-    /// Deterministic generator so any failing case is reproducible from the seed.
-    private var rng = SeededGenerator(seed: 0xC11B0A2DEADBEEF)
+        XCTAssertEqual(system.copies, 2)
+        XCTAssertTrue(system.activations.isEmpty)
+        XCTAssertTrue(system.deliveries.isEmpty)
+        XCTAssertNil(system.timer)
+        XCTAssertNil(system.observer)
+    }
 
-    // MARK: - Planner properties
+    @MainActor
+    func testWrongAppAtTimeoutCancelsAndIgnoresLateActivation() throws {
+        let system = FakePasteEnvironment()
+        let executor = ClipboardPasteExecutor(environment: system)
+        system.frontmostApplication = 2
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let timeout = try XCTUnwrap(system.timer)
+        let notify = try XCTUnwrap(system.observer)
+        notify(true) // A stale notification cannot confirm the wrong frontmost app.
+        timeout()
+        system.frontmostApplication = 1
+        notify(true)
+        timeout()
 
-    func testCopyAlwaysPrecedesPaste() {
-        for _ in 0..<2_000 {
-            let hasPrev = Bool.random(using: &rng)
-            let steps = ClipboardHistoryPastePlanner.steps(hasPreviousApp: hasPrev)
+        XCTAssertEqual(system.activations, [1])
+        XCTAssertTrue(system.deliveries.isEmpty)
+        XCTAssertNil(system.timer)
+        XCTAssertNil(system.observer)
+    }
 
-            let copyIndex = steps.firstIndex(of: .copyToPasteboard)
-            let pasteIndex = steps.firstIndex(of: .sendPasteKeystroke)
+    @MainActor
+    func testTimeoutCanRecoverMissedNotificationOnlyAfterFocusCheckAndSettling() throws {
+        let system = FakePasteEnvironment()
+        let executor = ClipboardPasteExecutor(environment: system)
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let timeout = try XCTUnwrap(system.timer)
+        system.frontmostApplication = 1
+        timeout()
+        XCTAssertTrue(system.deliveries.isEmpty)
+        let settle = try XCTUnwrap(system.timer)
+        settle()
+        XCTAssertEqual(system.deliveries, [1])
+    }
 
-            XCTAssertNotNil(copyIndex, "copy step must exist")
-            XCTAssertNotNil(pasteIndex, "paste step must exist")
-            if let copyIndex, let pasteIndex {
-                XCTAssertLessThan(copyIndex, pasteIndex,
-                                  "must copy to the pasteboard before pasting")
-            }
+    @MainActor
+    func testActivationTimeoutAndRepeatedCallbacksDeliverOnce() throws {
+        let system = FakePasteEnvironment()
+        let executor = ClipboardPasteExecutor(environment: system)
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let timeout = try XCTUnwrap(system.timer)
+        let notify = try XCTUnwrap(system.observer)
+        system.frontmostApplication = 1
+        notify(true)
+        let settle = try XCTUnwrap(system.timer)
+        notify(true)
+        timeout()
+        XCTAssertTrue(system.deliveries.isEmpty)
+        XCTAssertEqual(system.scheduledDelays, [0.6, 0.06])
+        settle()
+        settle()
+        timeout()
+        notify(true)
+        XCTAssertEqual(system.deliveries, [1])
+        XCTAssertNil(system.timer)
+        XCTAssertNil(system.observer)
+    }
+
+    @MainActor
+    func testFocusLossDuringSettlingCancelsEvenIfTargetReturns() throws {
+        let system = FakePasteEnvironment()
+        let executor = ClipboardPasteExecutor(environment: system)
+        system.frontmostApplication = 1
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let notify = try XCTUnwrap(system.observer)
+        let settle = try XCTUnwrap(system.timer)
+        notify(false)
+        notify(true)
+        settle()
+        XCTAssertTrue(system.deliveries.isEmpty)
+        XCTAssertNil(system.observer)
+        XCTAssertNil(system.timer)
+    }
+
+    @MainActor
+    func testSettlingRechecksFocusWithoutNotifications() throws {
+        for otherApp in [2, nil] as [Int?] {
+            let system = FakePasteEnvironment()
+            let executor = ClipboardPasteExecutor(environment: system)
+            system.frontmostApplication = 1
+            executor.copyAndPaste(item: system.item, previousApp: 1)
+            let settle = try XCTUnwrap(system.timer)
+            system.frontmostApplication = otherApp
+            settle()
+            XCTAssertTrue(system.deliveries.isEmpty)
+            XCTAssertNil(system.timer)
+            XCTAssertNil(system.observer)
         }
     }
 
-    func testStepsHaveExactlyOneCopyAndOnePaste() {
-        for _ in 0..<2_000 {
-            let steps = ClipboardHistoryPastePlanner.steps(hasPreviousApp: Bool.random(using: &rng))
-            XCTAssertEqual(steps.filter { $0 == .copyToPasteboard }.count, 1)
-            XCTAssertEqual(steps.filter { $0 == .sendPasteKeystroke }.count, 1)
-            XCTAssertEqual(steps.first, .copyToPasteboard)
-            XCTAssertEqual(steps.last, .sendPasteKeystroke)
+    @MainActor
+    func testClipboardChangeInvalidatesWaitingAndSettlingRequests() throws {
+        for alreadyFrontmost in [false, true] {
+            let system = FakePasteEnvironment()
+            let executor = ClipboardPasteExecutor(environment: system)
+            system.frontmostApplication = alreadyFrontmost ? 1 : nil
+            executor.copyAndPaste(item: system.item, previousApp: 1)
+            let callback = try XCTUnwrap(system.timer)
+            system.changeCount += 1
+            system.frontmostApplication = 1
+            callback()
+            XCTAssertTrue(system.deliveries.isEmpty)
+            XCTAssertNil(system.timer)
+            XCTAssertNil(system.observer)
         }
     }
 
-    func testActivationPlannedExactlyWhenPreviousAppKnown() {
-        for _ in 0..<2_000 {
-            let hasPrev = Bool.random(using: &rng)
-            let steps = ClipboardHistoryPastePlanner.steps(hasPreviousApp: hasPrev)
-            let activateIndex = steps.firstIndex(of: .activatePreviousApp)
-
-            if hasPrev {
-                guard let activateIndex,
-                      let copyIndex = steps.firstIndex(of: .copyToPasteboard),
-                      let pasteIndex = steps.firstIndex(of: .sendPasteKeystroke) else {
-                    return XCTFail("activation step missing when a previous app is known")
-                }
-                // Activate after copying, before pasting, so the copied content
-                // lands in the reactivated app at its cursor.
-                XCTAssertLessThan(copyIndex, activateIndex)
-                XCTAssertLessThan(activateIndex, pasteIndex)
-            } else {
-                XCTAssertNil(activateIndex, "must not activate when no previous app is known")
-            }
-        }
-    }
-
-    // MARK: - Timing gate properties
-
-    func testConfirmedActivationAlwaysPastes() {
-        for _ in 0..<5_000 {
-            let elapsed = TimeInterval.random(in: 0...2, using: &rng)
-            let timeout = TimeInterval.random(in: 0...2, using: &rng)
-            XCTAssertEqual(
-                ClipboardPasteGate.decide(activationConfirmed: true, elapsed: elapsed, timeout: timeout),
-                .paste,
-                "a confirmed activation must always paste immediately"
-            )
-        }
-    }
-
-    func testUnconfirmedBeforeTimeoutWaitsOtherwisePastes() {
-        for _ in 0..<5_000 {
-            let timeout = TimeInterval.random(in: 0.01...2, using: &rng)
-            let elapsed = TimeInterval.random(in: 0...(timeout * 2), using: &rng)
-            let decision = ClipboardPasteGate.decide(
-                activationConfirmed: false, elapsed: elapsed, timeout: timeout
-            )
-            if elapsed >= timeout {
-                XCTAssertEqual(decision, .paste, "fallback must paste once the timeout elapses")
-            } else {
-                XCTAssertEqual(decision, .waitForActivation, "must keep waiting before the timeout")
-            }
-        }
-    }
-
-    func testPasteDecisionIsMonotonicInElapsedTime() {
-        for _ in 0..<5_000 {
-            let timeout = TimeInterval.random(in: 0.01...2, using: &rng)
-            let early = TimeInterval.random(in: 0...2, using: &rng)
-            let later = early + TimeInterval.random(in: 0...2, using: &rng)
-
-            let earlyDecision = ClipboardPasteGate.decide(
-                activationConfirmed: false, elapsed: early, timeout: timeout
-            )
-            if earlyDecision == .paste {
-                XCTAssertEqual(
-                    ClipboardPasteGate.decide(activationConfirmed: false, elapsed: later, timeout: timeout),
-                    .paste,
-                    "once the gate opens it must stay open as more time elapses"
-                )
-            }
-        }
+    @MainActor
+    func testSupersededCallbacksCannotCancelOrDeliverNewSelectionForSameApp() throws {
+        let system = FakePasteEnvironment()
+        let executor = ClipboardPasteExecutor(environment: system)
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let oldTimeout = try XCTUnwrap(system.timer)
+        let oldObserver = try XCTUnwrap(system.observer)
+        system.frontmostApplication = 1
+        oldObserver(true)
+        let oldSettle = try XCTUnwrap(system.timer)
+        executor.copyAndPaste(item: system.item, previousApp: 1)
+        let newSettle = try XCTUnwrap(system.timer)
+        oldSettle()
+        oldObserver(false)
+        oldTimeout()
+        XCTAssertTrue(system.deliveries.isEmpty)
+        newSettle()
+        XCTAssertEqual(system.deliveries, [1])
+        XCTAssertEqual(system.copies, 2)
     }
 }
 
-/// Small reproducible RNG (SplitMix64) so property failures are deterministic.
-private struct SeededGenerator: RandomNumberGenerator {
-    private var state: UInt64
-    init(seed: UInt64) { state = seed }
+/// Retain callbacks in tests to simulate work already queued when cancellation runs.
+@MainActor
+private final class FakePasteEnvironment: ClipboardPasteEnvironment {
+    let item = ClipboardHistoryItem(content: "selection", type: .text)
+    var frontmostApplication: Int?
+    var changeCount = 0
+    var copies = 0
+    var activations: [Int] = []
+    var deliveries: [Int] = []
+    var scheduledDelays: [TimeInterval] = []
+    var timer: (@MainActor @Sendable () -> Void)?
+    var observer: (@MainActor @Sendable (Bool) -> Void)?
 
-    mutating func next() -> UInt64 {
-        state &+= 0x9E3779B97F4A7C15
-        var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
-        return z ^ (z >> 31)
+    func copy(_ item: ClipboardHistoryItem) -> Int? {
+        copies += 1
+        changeCount += 1
+        return changeCount
+    }
+
+    func activate(_ app: Int) {
+        XCTAssertGreaterThan(copies, 0)
+        XCTAssertNotNil(observer)
+        activations.append(app)
+    }
+
+    func observeFocus(of app: Int, _ report: @escaping @MainActor @Sendable (Bool) -> Void) -> () -> Void {
+        XCTAssertNil(observer)
+        observer = report
+        return { self.observer = nil }
+    }
+
+    func schedule(after delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> () -> Void {
+        XCTAssertNil(timer)
+        scheduledDelays.append(delay)
+        timer = action
+        return { self.timer = nil }
+    }
+
+    func paste(into app: Int, changeCount: Int) {
+        XCTAssertEqual(changeCount, self.changeCount)
+        XCTAssertEqual(frontmostApplication, app)
+        deliveries.append(app)
     }
 }

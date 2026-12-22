@@ -4,18 +4,32 @@ import CoreMedia
 import CoreImage
 import CoreVideo
 import AppKit
+import WindowSnapCapture
 
-protocol RegionCaptureDelegate: AnyObject {
+@MainActor
+protocol RegionCaptureDelegate: AnyObject, Sendable {
     func captureEngine(_ engine: RegionCaptureEngine, didOutputFrame image: CGImage)
     func captureEngine(_ engine: RegionCaptureEngine, didFailWithError error: Error)
 }
 
-final class RegionCaptureEngine: NSObject {
-    weak var delegate: RegionCaptureDelegate?
-    weak var frameSink: RegionFrameSink?
+// The session actor owns lifecycle state. outputLock protects the weak outputs and
+// cropRectLock protects the crop. Only sampleHandlerQueue renders frames, accesses
+// pixel buffer pools and calls the frame sink. Preview callbacks run on MainActor.
+final class RegionCaptureEngine: NSObject, @unchecked Sendable {
+    private let session = CaptureSessionStateMachine()
+    private let outputLock = NSLock()
+    private weak var preview: RegionCaptureDelegate?
+    private weak var sink: RegionFrameSink?
 
-    private var stream: SCStream?
-    private var streamOutput: CaptureStreamOutput?
+    var delegate: RegionCaptureDelegate? {
+        get { outputLock.withLock { preview } }
+        set { outputLock.withLock { preview = newValue } }
+    }
+
+    var frameSink: RegionFrameSink? {
+        get { outputLock.withLock { sink } }
+        set { outputLock.withLock { sink = newValue } }
+    }
 
     private let displayID: CGDirectDisplayID
     private var _cropRect: CGRect
@@ -40,10 +54,10 @@ final class RegionCaptureEngine: NSObject {
     }
 
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
-    private let renderLock = NSLock()
-    private let stateLock = NSLock()
-    private var isRunning = false
-    private var isStoppingRequested = false
+    private let outputColorSpace = CGColorSpaceCreateDeviceRGB()
+
+    // Serial sample queue guarantees single-threaded access, so one reusable pool per size is safe.
+    private var pixelBufferPools: [String: CVPixelBufferPool] = [:]
 
     init(displayID: CGDirectDisplayID, cropRect: CGRect, frameRate: Int = 30) {
         self.displayID = displayID
@@ -56,18 +70,30 @@ final class RegionCaptureEngine: NSObject {
         cropRect = rect
     }
 
-    /// Marks the engine so an in-flight `startCapture()` aborts after the next await.
+    /// Detaches both outputs synchronously, including before a queued start runs.
     func requestStop() {
-        stateLock.lock()
-        isStoppingRequested = true
-        stateLock.unlock()
+        outputLock.withLock {
+            preview = nil
+            sink = nil
+        }
     }
 
     func startCapture() async throws {
-        guard canBeginStart() else { return }
+        try await session.start { @Sendable token in
+            try await self.launchStream(token: token)
+        }
+    }
 
+    func stopCapture() async {
+        requestStop()
+        await session.stop()
+    }
+
+    private func launchStream(token: UInt64) async throws -> CaptureSessionStateMachine.StopOperation {
+        guard delegate != nil || frameSink != nil else { throw CancellationError() }
         let content = try await SCShareableContent.current
-        guard !stopWasRequested() else { return }
+        try Task.checkCancellation()
+        guard delegate != nil || frameSink != nil else { throw CancellationError() }
 
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw CaptureError.displayNotFound
@@ -89,84 +115,37 @@ final class RegionCaptureEngine: NSObject {
         config.pixelFormat = kCVPixelFormatType_32BGRA
         config.queueDepth = 3
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
-        let output = CaptureStreamOutput { [weak self] sampleBuffer in
-            self?.processSampleBuffer(sampleBuffer)
-        }
-
-        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleHandlerQueue)
-        try await stream.startCapture()
-
-        if !commitStartedStream(stream, output: output) {
-            try? await stream.stopCapture()
-            return
-        }
-
-        print("🎬 Capture started for display \(displayID)")
-    }
-
-    func stopCapture() async {
-        requestStop()
-        guard let stream = takeRunningStream() else { return }
-
-        do {
-            try await stream.stopCapture()
-        } catch {
-            print("⚠️ Error stopping capture: \(error)")
-        }
-
-        markStopped()
-        print("⏹️ Capture stopped")
-    }
-
-    private func canBeginStart() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return !isRunning && !isStoppingRequested
-    }
-
-    private func stopWasRequested() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return isStoppingRequested
-    }
-
-    private func commitStartedStream(_ stream: SCStream, output: CaptureStreamOutput) -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        if isStoppingRequested { return false }
-        self.stream = stream
-        self.streamOutput = output
-        self.isRunning = true
-        return true
-    }
-
-    private func takeRunningStream() -> SCStream? {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        guard isRunning else { return nil }
-        return stream
-    }
-
-    private func markStopped() {
-        stateLock.lock()
-        stream = nil
-        streamOutput = nil
-        isRunning = false
-        isStoppingRequested = false
-        stateLock.unlock()
+        let owner = try CaptureStreamOwner(
+            filter: filter,
+            configuration: config,
+            sampleHandlerQueue: sampleHandlerQueue,
+            handler: { [weak self] sample in self?.processSampleBuffer(sample) },
+            onFailure: { [weak self] error in
+                Task { [weak self] in
+                    guard let self, await self.session.didFail(token: token, error: error) else { return }
+                    AppLog.regionShare.error("Stream stopped with error: \(error.localizedDescription, privacy: .public)")
+                    await MainActor.run {
+                        self.delegate?.captureEngine(self, didFailWithError: error)
+                    }
+                }
+            }
+        )
+        try await owner.start()
+        AppLog.regionShare.info("Capture started for display \(self.displayID)")
+        return { await owner.stop() }
     }
 
     private func processSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        if stopWasRequested() || (delegate == nil && frameSink == nil) {
-            return
-        }
+        // Capture sink references once; only render what an active sink consumes.
+        let (activeDelegate, activeFrameSink) = outputLock.withLock { (preview, sink) }
+        if activeDelegate == nil && activeFrameSink == nil { return }
 
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
 
         let displayBounds = CGDisplayBounds(displayID)
+        guard displayBounds.width > 0, displayBounds.height > 0 else { return }
         let scaleX = CGFloat(CVPixelBufferGetWidth(pixelBuffer)) / displayBounds.width
         let scaleY = CGFloat(CVPixelBufferGetHeight(pixelBuffer)) / displayBounds.height
 
@@ -193,6 +172,7 @@ final class RegionCaptureEngine: NSObject {
         let outputWidth = max(1, Int(clampedCropRect.width.rounded(.down)))
         let outputHeight = max(1, Int(clampedCropRect.height.rounded(.down)))
         let outputRect = CGRect(x: 0, y: 0, width: outputWidth, height: outputHeight)
+
         var renderedImage: CGImage?
         var renderedPixelBuffer: CVPixelBuffer?
         autoreleasepool {
@@ -203,51 +183,79 @@ final class RegionCaptureEngine: NSObject {
                     y: -clampedCropRect.origin.y
                 )
             )
-            renderLock.lock()
-            renderedImage = ciContext.createCGImage(translatedImage, from: outputRect)
-            renderedPixelBuffer = makePixelBuffer(width: outputWidth, height: outputHeight)
-            if let renderedPixelBuffer {
-                ciContext.render(
+
+            // Mirror preview needs a CGImage; the frame sink (virtual camera) needs a pixel
+            // buffer. Only render the output that a sink is actually attached to.
+            if activeDelegate != nil {
+                renderedImage = ciContext.createCGImage(
                     translatedImage,
-                    to: renderedPixelBuffer,
-                    bounds: outputRect,
-                    colorSpace: CGColorSpaceCreateDeviceRGB()
+                    from: outputRect,
+                    format: .BGRA8,
+                    colorSpace: outputColorSpace
                 )
             }
-            renderLock.unlock()
+
+            if activeFrameSink != nil,
+               let buffer = makePooledPixelBuffer(width: outputWidth, height: outputHeight) {
+                ciContext.render(
+                    translatedImage,
+                    to: buffer,
+                    bounds: outputRect,
+                    colorSpace: outputColorSpace
+                )
+                renderedPixelBuffer = buffer
+            }
         }
 
-        guard let cgImage = renderedImage else { return }
-
-        if let renderedPixelBuffer {
-            frameSink?.regionCaptureDidOutputFrame(
+        if let renderedPixelBuffer, activeFrameSink === frameSink {
+            activeFrameSink?.regionCaptureDidOutputFrame(
                 renderedPixelBuffer,
                 presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             )
         }
 
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.delegate?.captureEngine(self, didOutputFrame: cgImage)
+        if let cgImage = renderedImage {
+            DispatchQueue.main.async { [weak self, weak activeDelegate] in
+                guard let self, let activeDelegate, activeDelegate === self.delegate else { return }
+                activeDelegate.captureEngine(self, didOutputFrame: cgImage)
+            }
         }
     }
 
-    private func makePixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+    private func makePooledPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        let key = "\(width)x\(height)"
+        let pool: CVPixelBufferPool
+        if let existing = pixelBufferPools[key] {
+            pool = existing
+        } else {
+            let poolAttributes = [kCVPixelBufferPoolMinimumBufferCountKey: 3] as CFDictionary
+            let pixelAttributes = [
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+            ] as CFDictionary
+            var createdPool: CVPixelBufferPool?
+            guard CVPixelBufferPoolCreate(
+                kCFAllocatorDefault,
+                poolAttributes,
+                pixelAttributes,
+                &createdPool
+            ) == kCVReturnSuccess, let createdPool else {
+                return nil
+            }
+            pixelBufferPools[key] = createdPool
+            pool = createdPool
+        }
+
         var pixelBuffer: CVPixelBuffer?
-        let attributes = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:]
-        ] as CFDictionary
-        let status = CVPixelBufferCreate(
+        guard CVPixelBufferPoolCreatePixelBuffer(
             kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_32BGRA,
-            attributes,
+            pool,
             &pixelBuffer
-        )
-        guard status == kCVReturnSuccess else { return nil }
+        ) == kCVReturnSuccess else {
+            return nil
+        }
         return pixelBuffer
     }
 
@@ -269,32 +277,54 @@ final class RegionCaptureEngine: NSObject {
     }
 }
 
-extension RegionCaptureEngine: SCStreamDelegate {
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        stateLock.lock()
-        let wasIntentional = isStoppingRequested
-        isRunning = false
-        if wasIntentional {
-            isStoppingRequested = false
-        }
-        stateLock.unlock()
+/// Keeps one generation's stream and delegate alive through shutdown.
+private actor CaptureStreamOwner {
+    private let stream: SCStream
+    private let output: CaptureStreamOutput
 
-        if wasIntentional { return }
+    init(
+        filter: SCContentFilter,
+        configuration: SCStreamConfiguration,
+        sampleHandlerQueue: DispatchQueue,
+        handler: @escaping @Sendable (CMSampleBuffer) -> Void,
+        onFailure: @escaping @Sendable (Error) -> Void
+    ) throws {
+        let output = CaptureStreamOutput(handler: handler, onFailure: onFailure)
+        let stream = SCStream(filter: filter, configuration: configuration, delegate: output)
+        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleHandlerQueue)
+        self.output = output
+        self.stream = stream
+    }
 
-        print("❌ Stream stopped with error: \(error)")
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.delegate?.captureEngine(self, didFailWithError: error)
+    func start() async throws {
+        try await stream.startCapture()
+    }
+
+    func stop() async {
+        defer { withExtendedLifetime(output) {} }
+        do {
+            try await stream.stopCapture()
+        } catch {
+            AppLog.regionShare.error("Error stopping capture: \(error.localizedDescription, privacy: .public)")
         }
     }
 }
 
-private final class CaptureStreamOutput: NSObject, SCStreamOutput {
-    private let handler: (CMSampleBuffer) -> Void
+private final class CaptureStreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let handler: @Sendable (CMSampleBuffer) -> Void
+    private let onFailure: @Sendable (Error) -> Void
 
-    init(handler: @escaping (CMSampleBuffer) -> Void) {
+    init(
+        handler: @escaping @Sendable (CMSampleBuffer) -> Void,
+        onFailure: @escaping @Sendable (Error) -> Void
+    ) {
         self.handler = handler
+        self.onFailure = onFailure
         super.init()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onFailure(error)
     }
 
     func stream(

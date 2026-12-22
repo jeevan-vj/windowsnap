@@ -1,6 +1,7 @@
 import AppKit
 import XCTest
 @testable import WindowSnap
+import WindowSnapCore
 
 final class CoordinateConverterTests: XCTestCase {
     func testAXAndAppKitRectsRoundTripOnPrimaryHeight() {
@@ -27,7 +28,7 @@ final class CoordinateConverterTests: XCTestCase {
 
     func testCenterKeepsCurrentSize() {
         let screen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
-        let frame = WindowManager.shared.calculateAXFrame(
+        let frame = GridCalculator.axFrame(
             for: .center,
             in: screen,
             currentSize: CGSize(width: 420, height: 310)

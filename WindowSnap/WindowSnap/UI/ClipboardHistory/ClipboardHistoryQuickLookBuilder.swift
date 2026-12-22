@@ -1,4 +1,5 @@
 import AppKit
+import WindowSnapClipboard
 
 enum ClipboardHistoryQuickLookBuilder {
     static let popoverSize = NSSize(width: 340, height: 240)

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapExpansion
 
 enum SnippetPasteboardWriter {
     struct WriteItem: Equatable {

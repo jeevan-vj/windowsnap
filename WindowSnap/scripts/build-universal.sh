@@ -23,60 +23,42 @@ echo -e "${BLUE}   Building for Apple Silicon (ARM64) + Intel (x86_64)${NC}"
 echo -e "${BLUE}════════════════════════════════════════════════════════${NC}"
 echo ""
 
-# Clean previous builds
-echo -e "${YELLOW}[1/5]${NC} Cleaning previous builds..."
-rm -rf "$BUILD_DIR/arm64-apple-macosx"
-rm -rf "$BUILD_DIR/x86_64-apple-macosx"
-rm -rf "$UNIVERSAL_DIR"
-mkdir -p "$UNIVERSAL_DIR"
-echo -e "${GREEN}✓${NC} Cleaned build directories"
-echo ""
-
 cd "$ROOT_DIR"
+source "$ROOT_DIR/scripts/sparkle.sh"
 
-# Build for Apple Silicon (ARM64)
-echo -e "${YELLOW}[2/5]${NC} Building for Apple Silicon (ARM64)..."
-if swift build \
-    -c "$RELEASE_CONFIG" \
-    --arch arm64 \
-    --product "$APP_NAME"; then
-    echo -e "${GREEN}✓${NC} ARM64 build successful"
-else
-    echo -e "${RED}✗${NC} ARM64 build failed"
-    exit 1
-fi
-echo ""
-
-# Build for Intel (x86_64)
-echo -e "${YELLOW}[3/5]${NC} Building for Intel (x86_64)..."
-if swift build \
-    -c "$RELEASE_CONFIG" \
-    --arch x86_64 \
-    --product "$APP_NAME"; then
-    echo -e "${GREEN}✓${NC} x86_64 build successful"
-else
-    echo -e "${RED}✗${NC} x86_64 build failed"
-    exit 1
-fi
-echo ""
-
-# Create universal binary using lipo
-echo -e "${YELLOW}[4/5]${NC} Creating universal binary..."
-
-ARM64_BINARY="$BUILD_DIR/arm64-apple-macosx/$RELEASE_CONFIG/$APP_NAME"
-X86_64_BINARY="$BUILD_DIR/x86_64-apple-macosx/$RELEASE_CONFIG/$APP_NAME"
+echo -e "${YELLOW}[1/6]${NC} Preparing universal build outputs..."
+ARM64_BINARY="$UNIVERSAL_DIR/$APP_NAME-arm64"
+X86_64_BINARY="$UNIVERSAL_DIR/$APP_NAME-x86_64"
 UNIVERSAL_BINARY="$UNIVERSAL_DIR/$APP_NAME"
+mkdir -p "$UNIVERSAL_DIR"
+rm -f "$ARM64_BINARY" "$X86_64_BINARY" "$UNIVERSAL_BINARY"
+rm -rf "$UNIVERSAL_DIR/Sparkle.framework"
 
-# Check if both binaries exist
-if [[ ! -f "$ARM64_BINARY" ]]; then
-    echo -e "${RED}✗${NC} ARM64 binary not found at: $ARM64_BINARY"
-    exit 1
-fi
+build_and_stage() {
+    local arch="$1" destination="$2" bin_dir
+    local -a flags=(-c "$RELEASE_CONFIG" --arch "$arch" --product "$APP_NAME")
 
-if [[ ! -f "$X86_64_BINARY" ]]; then
-    echo -e "${RED}✗${NC} x86_64 binary not found at: $X86_64_BINARY"
-    exit 1
-fi
+    swift build "${flags[@]}"
+    bin_dir="$(swift build "${flags[@]}" --show-bin-path)"
+    if [[ -z "$bin_dir" || ! -f "$bin_dir/$APP_NAME" ]]; then
+        echo "Missing $arch binary: $bin_dir/$APP_NAME" >&2
+        return 1
+    fi
+
+    # Swift Build can reuse the same product directory for both architectures.
+    cp "$bin_dir/$APP_NAME" "$destination"
+    if [[ "$arch" == arm64 ]] && sparkle_enabled; then
+        ditto "$bin_dir/Sparkle.framework" "$UNIVERSAL_DIR/Sparkle.framework"
+    fi
+}
+
+echo -e "${YELLOW}[2/6]${NC} Building for Apple Silicon (ARM64)..."
+build_and_stage arm64 "$ARM64_BINARY"
+
+echo -e "${YELLOW}[3/6]${NC} Building for Intel (x86_64)..."
+build_and_stage x86_64 "$X86_64_BINARY"
+
+echo -e "${YELLOW}[4/6]${NC} Creating universal binary..."
 
 # Combine binaries
 if lipo -create \

@@ -1,8 +1,8 @@
-# Clipboard History Behavior Contract
+# Clipboard history behavior contract
 
-This document locks expected behavior before and during UI refactors. Any change must preserve these contracts unless explicitly versioned.
+WindowSnap copies the selected item and sends Cmd+V only to the app that opened clipboard history. Preserve these behaviors during UI refactors and version any changes.
 
-## Data Flow
+## Data flow
 
 ```
 ClipboardManager.getHistory()
@@ -23,10 +23,10 @@ ClipboardManager.getHistory()
 - Escape while search focused and non-empty: clears search and re-filters; does not close window
 - Escape when search empty or not editing: closes window
 - Cmd+F: focus search field
-- Return while the search field is focused: pastes the selected item (same as the table). The keystroke is routed from the field editor, not swallowed by the search field.
+- Return while the search field has focus: the field editor starts the same guarded paste flow as the table.
 - Up/Down while the search field is focused: move the list selection (so you can filter, then arrow + Return without leaving the field)
 
-## Type Filters
+## Type filters
 
 - Chips: Text, URL, Rich Text, Image, File (multi-select)
 - Combined with search via AND semantics
@@ -40,11 +40,11 @@ ClipboardManager.getHistory()
 - Arrow Up/Down skip header rows
 - Pin toggle preserves selection on same item id after reorder
 
-## Keyboard Actions
+## Keyboard actions
 
 | Input | Action |
 |-------|--------|
-| Enter / Return | Copy selected item to clipboard, simulate Cmd+V in previous app, close window |
+| Enter / Return | Copy the selection, start the guarded paste flow and hide the window |
 | Cmd+C | Copy selected item without paste |
 | Cmd+P | Toggle pin on selected item |
 | Cmd+Backspace | Delete selected item |
@@ -53,26 +53,27 @@ ClipboardManager.getHistory()
 | Tab | Toggle focus between search field and table |
 | Double-click row | Same as Enter (paste flow) |
 
-## Paste Flow
+## Paste flow (v2)
 
-1. Store `previousApp` when window opens
-2. Copy item via `ClipboardManager.copyToClipboard`
-3. Hide window and request activation of `previousApp`
-4. Wait for `previousApp` to become frontmost (`didActivateApplicationNotification`), then simulate Cmd+V after a short settle delay. A fixed timeout (0.6s) pastes anyway if activation is never confirmed, so a missed notification never drops the paste.
+1. When clipboard history opens, record the frontmost app as `previousApp`.
+2. On selection, cancel any pending paste, copy the item and record the clipboard change count. If the target is missing, has quit or is WindowSnap itself, stop after copying.
+3. Request activation if needed. Check which app has focus immediately and on activation notifications. If no check confirms focus within 600 ms, check once more and cancel unless `previousApp` is frontmost.
+4. Once the target has focus, wait 60 ms. Cancel if the target loses focus during that interval, even if it regains focus.
+5. Recheck the app’s identity, focus and clipboard change count immediately before sending Cmd+V. Send it once, directly to the target process.
 
-A fixed delay after `activate` is not enough: the clipboard window activates WindowSnap (an accessory app) to take key focus, and macOS returns activation to the previous app asynchronously. Pasting before that app is frontmost sends Cmd+V into nothing, so the item is copied but never lands at the cursor.
+A clipboard change or a newer selection cancels the pending paste. Late callbacks cannot revive it. If activation fails and the clipboard still holds the item, you can paste it manually.
 
-## Periodic Refresh
+## History refresh
 
-- Interval: 500ms while window visible
-- Only reloads when search field is empty and history count changed
+- While the window is visible, history change notifications trigger a check for changes to item order, identity, pin state, timestamps or URL previews. WindowSnap reapplies the current filters when the history changes.
+- Clearing history purges cached items and images even when the window is hidden. Disabling URL previews removes cached titles and icons without deleting clipboard items.
 
 ## Footer
 
 - Hints: Paste, Delete, Pin, Copy, Close (static)
 - Count: `"N items"` or `"N of M"` when filtering; includes filter names when type chips active
 
-## Clear History
+## Clear history
 
 - Trash button shows confirmation alert before clearing
 - Disabled when history is empty

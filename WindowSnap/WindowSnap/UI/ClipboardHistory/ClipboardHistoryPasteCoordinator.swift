@@ -1,155 +1,215 @@
 import AppKit
 import Foundation
+import WindowSnapClipboard
 
-/// Ordered side effects needed to surface a clipboard item in the user's app.
-enum ClipboardPasteStep: Equatable {
-    case copyToPasteboard
-    case activatePreviousApp
-    case sendPasteKeystroke
-}
-
-/// Pure planner for the paste flow. Kept free of AppKit timing so the ordering
-/// contract can be property-tested.
-enum ClipboardHistoryPastePlanner {
-    /// The steps, in order, required to deliver a clipboard item to the frontmost
-    /// text cursor. Activation is only planned when a previous app is known.
-    static func steps(hasPreviousApp: Bool) -> [ClipboardPasteStep] {
-        var steps: [ClipboardPasteStep] = [.copyToPasteboard]
-        if hasPreviousApp { steps.append(.activatePreviousApp) }
-        steps.append(.sendPasteKeystroke)
-        return steps
-    }
-}
-
-/// Pure decision for when the paste keystroke may be sent after activation was
-/// requested. Factored out of the executor so the timing contract is testable.
-enum ClipboardPasteGate {
-    enum Decision: Equatable {
-        case waitForActivation
-        case paste
+/// A timeout can recover a missed notification, but never substitutes for focus.
+struct ClipboardPasteFlow {
+    enum Event: Sendable {
+        case checkFocus, lostFocus, activationTimeout, settled
     }
 
-    /// Paste once the target app is confirmed frontmost, or once the fallback
-    /// timeout elapses so a missed activation notification never drops the paste.
-    static func decide(
-        activationConfirmed: Bool,
-        elapsed: TimeInterval,
-        timeout: TimeInterval
-    ) -> Decision {
-        if activationConfirmed { return .paste }
-        if elapsed >= timeout { return .paste }
-        return .waitForActivation
-    }
-}
-
-enum ClipboardHistoryPasteCoordinator {
-    /// Copies the item to the pasteboard, then pastes it into the previous app at
-    /// the text cursor once that app is frontmost again.
-    static func copyAndPaste(
-        item: ClipboardHistoryItem,
-        previousApp: NSRunningApplication?
-    ) {
-        ClipboardManager.shared.copyToClipboard(item)
-        ClipboardPasteExecutor.shared.run(previousApp: previousApp)
+    enum Action {
+        case wait, startSettling, cancel, paste
     }
 
-    static func simulatePaste() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        if let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true) {
-            keyDown.flags = .maskCommand
-            keyDown.post(tap: .cghidEventTap)
+    private enum Phase {
+        case waitingForActivation, settling, finished
+    }
+
+    let changeCount: Int
+    private var phase = Phase.waitingForActivation
+
+    init(changeCount: Int) {
+        self.changeCount = changeCount
+    }
+
+    /// Consume an observation and decide whether this request can advance.
+    mutating func receive(_ event: Event, isFrontmost: Bool, changeCount: Int) -> Action {
+        guard phase != .finished else { return .wait }
+        guard changeCount == self.changeCount else {
+            phase = .finished
+            return .cancel
         }
-        if let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) {
-            keyUp.flags = .maskCommand
-            keyUp.post(tap: .cghidEventTap)
+
+        switch phase {
+        case .waitingForActivation:
+            guard event == .checkFocus || event == .activationTimeout else { return .wait }
+            if isFrontmost {
+                phase = .settling
+                return .startSettling
+            }
+            guard event == .activationTimeout else { return .wait }
+            phase = .finished
+            return .cancel
+        case .settling:
+            // A switch away and back invalidates the original confirmation.
+            guard event != .lostFocus, isFrontmost else {
+                phase = .finished
+                return .cancel
+            }
+            guard event == .settled else { return .wait }
+            phase = .finished
+            return .paste
+        case .finished:
+            return .wait
         }
     }
 }
 
-/// Drives the activate-then-paste sequence, waiting for the previous app to
-/// actually become frontmost before sending Cmd+V.
-///
-/// The clipboard history window activates WindowSnap (an accessory app) to take
-/// key focus, so on selection the previous app must regain activation before the
-/// paste keystroke is delivered. macOS returns activation asynchronously, so a
-/// fixed delay races and the paste lands nowhere. This waits for the real
-/// activation, with a timeout fallback.
-final class ClipboardPasteExecutor {
-    static let shared = ClipboardPasteExecutor()
+/// Provides the effects and observations for a single clipboard selection.
+@MainActor
+protocol ClipboardPasteEnvironment {
+    associatedtype Application: Equatable & Sendable
 
-    /// Longest wait for activation before pasting anyway.
-    private let activationTimeout: TimeInterval = 0.6
-    /// Settle time after activation so the previous app restores first responder.
-    private let settleDelay: TimeInterval = 0.06
+    var frontmostApplication: Application? { get }
+    var changeCount: Int { get }
+    func copy(_ item: ClipboardHistoryItem) -> Int?
+    func activate(_ app: Application)
+    func observeFocus(of app: Application, _ report: @escaping @MainActor @Sendable (Bool) -> Void) -> () -> Void
+    func schedule(after delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> () -> Void
+    func paste(into app: Application, changeCount: Int)
+}
 
-    private var activationObserver: NSObjectProtocol?
-    private var timeoutWorkItem: DispatchWorkItem?
-    private var startedAt = Date()
+/// Owns one pending paste. Callbacks can outlive cancellation, even for the same app.
+@MainActor
+final class ClipboardPasteExecutor<Environment: ClipboardPasteEnvironment> {
+    private let environment: Environment
+    private var generation: UInt64 = 0
+    private var flow: ClipboardPasteFlow?
+    private var stopObserving: (() -> Void)?
+    private var cancelTimer: (() -> Void)?
 
-    private init() {}
+    init(environment: Environment) {
+        self.environment = environment
+    }
 
-    func run(previousApp: NSRunningApplication?) {
-        guard let app = previousApp else {
-            // No app to restore: paste into whatever is frontmost after a short beat.
-            schedulePaste(after: settleDelay)
+    /// Copy even when the previous app is unavailable, cancelling any earlier paste.
+    func copyAndPaste(item: ClipboardHistoryItem, previousApp: Environment.Application?) {
+        generation &+= 1
+        let id = generation
+        finish()
+        guard let count = environment.copy(item), let app = previousApp, generation == id else { return }
+        flow = ClipboardPasteFlow(changeCount: count)
+
+        stopObserving = environment.observeFocus(of: app) { [weak self] focused in
+            self?.receive(focused ? .checkFocus : .lostFocus, for: app, id: id)
+        }
+        cancelTimer = environment.schedule(after: 0.6) { [weak self] in
+            self?.receive(.activationTimeout, for: app, id: id)
+        }
+        if environment.frontmostApplication != app {
+            environment.activate(app)
+        }
+        receive(.checkFocus, for: app, id: id)
+    }
+
+    private func receive(_ event: ClipboardPasteFlow.Event, for app: Environment.Application, id: UInt64) {
+        guard generation == id, let count = flow?.changeCount else { return }
+        let isFrontmost = environment.frontmostApplication == app
+        let currentCount = environment.changeCount
+        guard generation == id,
+              let action = flow?.receive(event, isFrontmost: isFrontmost, changeCount: currentCount) else { return }
+
+        switch action {
+        case .wait:
             return
-        }
-
-        cancelPending()
-        startedAt = Date()
-
-        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            let activated = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            guard activated?.processIdentifier == app.processIdentifier else { return }
-            self?.resolve(activationConfirmed: true)
-        }
-
-        let timeout = DispatchWorkItem { [weak self] in
-            self?.resolve(activationConfirmed: false)
-        }
-        timeoutWorkItem = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + activationTimeout, execute: timeout)
-
-        app.activate(options: .activateIgnoringOtherApps)
-
-        // If the app is already frontmost no activation notification will fire.
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier {
-            resolve(activationConfirmed: true)
+        case .startSettling:
+            cancelTimer?()
+            cancelTimer = environment.schedule(after: 0.06) { [weak self] in
+                self?.receive(.settled, for: app, id: id)
+            }
+        case .cancel:
+            finish()
+        case .paste:
+            finish()
+            guard generation == id else { return }
+            environment.paste(into: app, changeCount: count)
         }
     }
 
-    private func resolve(activationConfirmed: Bool) {
-        // Only the first of {notification, timeout, immediate check} should win.
-        guard activationObserver != nil || timeoutWorkItem != nil else { return }
+    private func finish() {
+        flow = nil
+        cancelTimer?()
+        cancelTimer = nil
+        stopObserving?()
+        stopObserving = nil
+    }
+}
 
-        let elapsed = Date().timeIntervalSince(startedAt)
-        let decision = ClipboardPasteGate.decide(
-            activationConfirmed: activationConfirmed,
-            elapsed: elapsed,
-            timeout: activationTimeout
-        )
-        guard decision == .paste else { return }
+/// Copies the selection and restores the app that opened clipboard history.
+@MainActor
+enum ClipboardHistoryPasteCoordinator {
+    private static let executor = ClipboardPasteExecutor(environment: SystemPasteEnvironment())
 
-        cancelPending()
-        schedulePaste(after: settleDelay)
+    static func copyAndPaste(item: ClipboardHistoryItem, previousApp: NSRunningApplication?) {
+        let target = previousApp.flatMap { app in
+            app != .current && !app.isTerminated && app.processIdentifier > 0 ? app : nil
+        }
+        executor.copyAndPaste(item: item, previousApp: target)
+    }
+}
+
+@MainActor
+private struct SystemPasteEnvironment: ClipboardPasteEnvironment {
+    var frontmostApplication: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
+    var changeCount: Int { NSPasteboard.general.changeCount }
+
+    func copy(_ item: ClipboardHistoryItem) -> Int? {
+        ClipboardManager.shared.copyToClipboard(item)
+        let count = changeCount
+        guard NSPasteboard.general.types?.isEmpty == false else { return nil }
+        return count
     }
 
-    private func schedulePaste(after delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            ClipboardHistoryPasteCoordinator.simulatePaste()
+    func activate(_ app: NSRunningApplication) {
+        if #available(macOS 14, *) {
+            app.activate(options: [])
+        } else {
+            app.activate(options: .activateIgnoringOtherApps)
         }
     }
 
-    private func cancelPending() {
-        if let activationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(activationObserver)
-            self.activationObserver = nil
+    func observeFocus(
+        of app: NSRunningApplication,
+        _ report: @escaping @MainActor @Sendable (Bool) -> Void
+    ) -> () -> Void {
+        let center = NSWorkspace.shared.notificationCenter
+        let activation = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            let active = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { report(active == app) }
         }
-        timeoutWorkItem?.cancel()
-        timeoutWorkItem = nil
+        let deactivation = center.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            let inactive = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard inactive == app else { return }
+            MainActor.assumeIsolated { report(false) }
+        }
+        return {
+            center.removeObserver(activation)
+            center.removeObserver(deactivation)
+        }
+    }
+
+    func schedule(after delay: TimeInterval, _ action: @escaping @MainActor @Sendable () -> Void) -> () -> Void {
+        let work = DispatchWorkItem { MainActor.assumeIsolated { action() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        return { work.cancel() }
+    }
+
+    func paste(into app: NSRunningApplication, changeCount: Int) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false) else { return }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+
+        // Compare application identity before using the PID, which macOS can reuse.
+        let pid = app.processIdentifier
+        guard pid > 0, !app.isTerminated, self.changeCount == changeCount, frontmostApplication == app else { return }
+        down.postToPid(pid)
+        up.postToPid(pid)
     }
 }

@@ -42,7 +42,9 @@ sign_bundle() {
   local path="$1"
   echo "Signing nested bundle: ${path#$APP_PATH/}"
   local args=(--force --sign "$CODESIGN_ID" --options runtime --timestamp)
-  if [[ "$path" == *.systemextension ]]; then
+  if [[ "$path" == "$sparkle_framework/Versions/B/XPCServices/Downloader.xpc" ]]; then
+    args+=(--preserve-metadata=entitlements)
+  elif [[ "$path" == *.systemextension ]]; then
     if [[ -n "$VIRTUAL_CAMERA_EXTENSION_ENTITLEMENTS" ]]; then
       [[ -f "$VIRTUAL_CAMERA_EXTENSION_ENTITLEMENTS" ]] \
         || die "Extension entitlements file not found: $VIRTUAL_CAMERA_EXTENSION_ENTITLEMENTS"
@@ -59,8 +61,22 @@ sign_bundle() {
   /usr/bin/codesign "${args[@]}"
 }
 
+# Sign each Sparkle helper as a unit. Signing its executable separately first
+# would discard the downloader's original entitlements.
+source "$ROOT_DIR/scripts/sparkle.sh"
+sparkle_framework="$APP_PATH/Contents/Frameworks/Sparkle.framework"
+if [[ -d "$sparkle_framework" ]]; then
+  for component in "${SPARKLE_COMPONENTS[@]}"; do
+    sign_bundle "$sparkle_framework/$component"
+  done
+  sign_bundle "$sparkle_framework"
+fi
+
 # BSD find's -depth traversal guarantees children are signed before containers.
 while IFS= read -r -d '' path; do
+  if [[ "$path" == "$sparkle_framework" || "$path" == "$sparkle_framework/"* ]]; then
+    continue
+  fi
   if [[ -f "$path" ]]; then
     sign_file "$path"
   else

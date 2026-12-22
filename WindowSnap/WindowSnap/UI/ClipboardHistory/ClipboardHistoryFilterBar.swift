@@ -1,4 +1,5 @@
 import AppKit
+import WindowSnapClipboard
 
 protocol ClipboardHistoryFilterBarDelegate: AnyObject {
     func filterBar(_ filterBar: ClipboardHistoryFilterBar, didToggle type: ClipboardItemType, isActive: Bool)

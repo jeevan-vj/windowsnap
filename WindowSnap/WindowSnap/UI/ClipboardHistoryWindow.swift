@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapClipboard
 
 private final class NonDraggableScrollView: NSScrollView {
     override var mouseDownCanMoveWindow: Bool { false }
@@ -128,6 +129,9 @@ class ClipboardHistoryWindow: NSWindow {
         setupUI()
         presentationCache.onPurge = { [weak self] in
             self?.handleHistoryPurged()
+        }
+        presentationCache.onURLPreviewsRemoved = { [weak self] rows in
+            self?.tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
         }
         acceptsMouseMovedEvents = true
         loadHistory()
@@ -367,7 +371,7 @@ class ClipboardHistoryWindow: NSWindow {
 
     @objc private func handleHistoryChanged() {
         guard isVisible else { return }
-        loadHistory()
+        loadHistory(ifChanged: true)
     }
 
     private func selectedItem() -> ClipboardHistoryItem? {
@@ -376,8 +380,10 @@ class ClipboardHistoryWindow: NSWindow {
         return nil
     }
 
-    private func loadHistory() {
-        history = ClipboardManager.shared.getHistory()
+    private func loadHistory(ifChanged: Bool = false) {
+        let items = ClipboardManager.shared.getHistory()
+        if ifChanged && presentationCache.matchesHistory(items) { return }
+        history = items
         applySearchFilter()
         updateUI()
     }
@@ -389,7 +395,6 @@ class ClipboardHistoryWindow: NSWindow {
         quickLookPopover = nil
         searchBar.resetSearch()
         filterBar.resetFilters()
-        tableView.reloadData()
         updateUI()
     }
 
@@ -438,11 +443,9 @@ class ClipboardHistoryWindow: NSWindow {
             )
         )
 
-        if hasItems {
-            tableView.reloadData()
-            if selectedIndex < displayItems.count {
-                tableView.selectRowIndexes(IndexSet(integer: selectedIndex), byExtendingSelection: false)
-            }
+        tableView.reloadData()
+        if selectedIndex < displayItems.count {
+            tableView.selectRowIndexes(IndexSet(integer: selectedIndex), byExtendingSelection: false)
         }
         restoreSearchFocusIfNeeded()
     }
@@ -521,7 +524,6 @@ class ClipboardHistoryWindow: NSWindow {
         alert.alertStyle = .warning
         if alert.runModal() == .alertFirstButtonReturn {
             ClipboardManager.shared.clearHistory()
-            loadHistory()
         }
     }
 
@@ -658,7 +660,7 @@ extension ClipboardHistoryWindow: NSTableViewDelegate {
         case .item(let item):
             let cellView = ClipboardHistoryCellView()
             cellView.delegate = self
-            cellView.configure(with: item)
+            cellView.configure(with: item, imageCache: presentationCache.images)
             cellView.isSelected = row == selectedIndex
             return cellView
         }

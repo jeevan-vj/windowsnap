@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import WindowSnapCapture
 
 /// Owns virtual-screen lifecycle: SPI create, ScreenCaptureKit preview, and sleep/wake recovery.
 final class VirtualDisplayController: NSObject {
@@ -195,7 +196,7 @@ final class VirtualDisplayController: NSObject {
     }
 
     private func presentMirror(displayID: CGDirectDisplayID) {
-        let bounds = RegionShareManager.shared.getDisplayBounds(for: displayID)
+        let bounds = RegionShareManager.getDisplayBounds(for: displayID)
             ?? CGDisplayBounds(displayID)
         if let mirrorWindow {
             mirrorWindow.updateDisplay(displayID: displayID, bounds: bounds)
@@ -231,7 +232,7 @@ final class VirtualDisplayController: NSObject {
 
     private func startCapture(for displayID: CGDirectDisplayID) {
         guard wantsCapture, mirrorWindow != nil else { return }
-        guard let bounds = RegionShareManager.shared.getDisplayBounds(for: displayID) else {
+        guard let bounds = RegionShareManager.getDisplayBounds(for: displayID) else {
             mirrorWindow?.showPlaceholder("Waiting for virtual screen bounds…")
             return
         }
@@ -320,7 +321,7 @@ final class VirtualDisplayController: NSObject {
             return
         }
 
-        let bounds = RegionShareManager.shared.getDisplayBounds(for: displayID) ?? CGDisplayBounds(displayID)
+        let bounds = RegionShareManager.getDisplayBounds(for: displayID) ?? CGDisplayBounds(displayID)
         mirrorWindow?.updateDisplay(displayID: displayID, bounds: bounds)
         if wantsCapture {
             startCapture(for: displayID)

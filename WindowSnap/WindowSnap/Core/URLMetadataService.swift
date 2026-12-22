@@ -2,14 +2,13 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Resolves a page title and favicon for clipboard URLs.
-///
-/// Results are cached in memory for the lifetime of the process. Only `http`/`https`
-/// URLs are fetched, bodies are size-capped, and requests time out quickly so a slow
-/// site never stalls enrichment.
-actor URLMetadataService {
-    static let shared = URLMetadataService()
+/// Provides previews for one uninterrupted period of consent.
+protocol URLMetadataProviding: AnyObject, Sendable {
+    func metadata(for url: URL) async -> URLMetadataService.Metadata?
+}
 
+/// Keeps titles and icons in memory until the manager discards this session.
+actor URLMetadataService: URLMetadataProviding {
     struct Metadata: Sendable {
         let title: String?
         let faviconBase64: String?
@@ -20,11 +19,14 @@ actor URLMetadataService {
     private var faviconCache: [String: String] = [:]
     private var inFlightHosts: Set<String> = []
 
-    private let maxBodyBytes = 512 * 1024
+    private static let maxBodyBytes = 512 * 1024
     private let faviconPixelSize = 36
 
     init() {
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
         configuration.timeoutIntervalForRequest = 6
         configuration.timeoutIntervalForResource = 10
         configuration.httpAdditionalHeaders = [
@@ -34,9 +36,12 @@ actor URLMetadataService {
         session = URLSession(configuration: configuration)
     }
 
+    deinit { session.invalidateAndCancel() }
+
     /// Returns a title and favicon for `url`, fetching them once and caching thereafter.
     func metadata(for url: URL) async -> Metadata? {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+        guard !Task.isCancelled, url.host != nil, url.user == nil, url.password == nil,
+              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return nil
         }
 
@@ -44,21 +49,44 @@ actor URLMetadataService {
         if let cached = titleCache[key] { return cached }
 
         let title = await fetchTitle(from: url)
+        guard !Task.isCancelled else { return nil }
         let favicon = await favicon(for: url)
+        guard !Task.isCancelled else { return nil }
         let metadata = Metadata(title: title, faviconBase64: favicon)
         titleCache[key] = metadata
         return metadata
     }
 
+    /// Stops consuming bytes at the limit even for chunked or compressed responses.
+    static func readPrefix<Bytes: AsyncSequence>(_ bytes: Bytes, limit: Int) async throws -> Data
+    where Bytes.Element == UInt8 {
+        var data = Data()
+        for try await byte in bytes.prefix(limit) {
+            try Task.checkCancellation()
+            data.append(byte)
+        }
+        return data
+    }
+
+    private func fetchBody(from url: URL) async throws -> (Data, HTTPURLResponse) {
+        try Task.checkCancellation()
+        let (bytes, response) = try await session.bytes(from: url)
+        defer { bytes.task.cancel() }
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw URLError(.badServerResponse)
+        }
+        let data = try await withTaskCancellationHandler {
+            try await Self.readPrefix(bytes, limit: Self.maxBodyBytes)
+        } onCancel: {
+            bytes.task.cancel()
+        }
+        return (data, http)
+    }
+
     // MARK: - Title
 
     private func fetchTitle(from url: URL) async -> String? {
-        guard let (data, response) = try? await session.data(from: url),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            return nil
-        }
-
-        let capped = data.prefix(maxBodyBytes)
+        guard let (capped, http) = try? await fetchBody(from: url), !Task.isCancelled else { return nil }
         let encoding = Self.textEncoding(from: http) ?? .utf8
         let html = String(data: capped, encoding: encoding)
             ?? String(data: capped, encoding: .utf8)
@@ -107,8 +135,9 @@ actor URLMetadataService {
         defer { inFlightHosts.remove(host) }
 
         for candidate in faviconCandidates(for: url) {
-            guard let (data, response) = try? await session.data(from: candidate),
-                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+            guard !Task.isCancelled else { return nil }
+            guard let (data, _) = try? await fetchBody(from: candidate), !Task.isCancelled,
+                  data.count < Self.maxBodyBytes,
                   let encoded = Self.downscaledPNGBase64(from: data, maxPixel: faviconPixelSize) else {
                 continue
             }

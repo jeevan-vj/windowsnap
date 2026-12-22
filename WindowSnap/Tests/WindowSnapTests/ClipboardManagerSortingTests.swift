@@ -1,6 +1,7 @@
 import Foundation
 @testable import WindowSnap
 import XCTest
+import WindowSnapClipboard
 
 final class ClipboardManagerSortingTests: XCTestCase {
     private func makeItem(

@@ -1,6 +1,8 @@
 import AppKit
 import Foundation
+import WindowSnapCore
 
+@MainActor
 final class StatusBarController: NSObject, NSMenuDelegate {
     var onShowAccessibilitySetup: (() -> Void)?
     var onAccessibilityRequired: (() -> Void)?
@@ -17,6 +19,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private weak var accessibilitySetupMenuItem: NSMenuItem?
     private weak var connectVirtualScreenMenuItem: NSMenuItem?
     private weak var disconnectVirtualScreenMenuItem: NSMenuItem?
+    private weak var screenZonesMenu: NSMenu?
 
     var menuForTesting: NSMenu? { statusItem.menu }
 
@@ -197,6 +200,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         regionShareItem.submenu = regionShareMenu
         menu.addItem(regionShareItem)
 
+        // SCREEN ZONES: carve the screen into named zones, each a share-pickable window
+        let screenZonesSubmenu = NSMenu()
+        let screenZonesItem = NSMenuItem(title: "Screen Zones", action: nil, keyEquivalent: "")
+        screenZonesItem.submenu = screenZonesSubmenu
+        screenZonesItem.toolTip = "Divide the screen into named zones; share any zone's window in Zoom, Meet, or Teams"
+        menu.addItem(screenZonesItem)
+        screenZonesMenu = screenZonesSubmenu
+        rebuildScreenZonesMenu()
+
         menu.addItem(NSMenuItem.separator())
 
         let accessibilityItem = NSMenuItem(title: "Set Up Accessibility…", action: #selector(showAccessibilitySetup), keyEquivalent: "")
@@ -207,6 +219,12 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let preferencesItem = NSMenuItem(title: "Settings…", action: #selector(showPreferences), keyEquivalent: ",")
         preferencesItem.target = self
         menu.addItem(preferencesItem)
+
+        if UpdateManager.shared.isAvailable {
+            let updates = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+            updates.target = self
+            menu.addItem(updates)
+        }
 
         let aboutItem = NSMenuItem(title: "About WindowSnap", action: #selector(showAbout), keyEquivalent: "")
         aboutItem.target = self
@@ -319,8 +337,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func observeClipboardPauseState() {
         clipboardPauseObserver = ClipboardPauseStateObserver { [weak self] isPaused in
-            let update: () -> Void = { self?.pauseClipboardMenuItem?.state = isPaused ? .on : .off }
-            if Thread.isMainThread { update() } else { DispatchQueue.main.async(execute: update) }
+            Task { @MainActor in
+                self?.pauseClipboardMenuItem?.state = isPaused ? .on : .off
+            }
         }
     }
 
@@ -330,7 +349,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.updateTextExpanderMenuItem(for: TextExpanderRuntimeController.shared.state)
+            Task { @MainActor in
+                self?.updateTextExpanderMenuItem(for: TextExpanderRuntimeController.shared.state)
+            }
         }
     }
 
@@ -352,7 +373,71 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         refreshPermissionState()
         refreshVirtualScreenMenuItems()
+        rebuildScreenZonesMenu()
         updateTextExpanderMenuItem(for: TextExpanderRuntimeController.shared.state)
+    }
+
+    private func rebuildScreenZonesMenu() {
+        guard let menu = screenZonesMenu else { return }
+        menu.removeAllItems()
+
+        let addItem = NSMenuItem(title: "Add Zone…", action: #selector(addScreenZone), keyEquivalent: "")
+        addItem.target = self
+        menu.addItem(addItem)
+        menu.addItem(NSMenuItem.separator())
+
+        let zones = RegionShareManager.shared.zones
+        if zones.isEmpty {
+            let empty = NSMenuItem(title: "No zones yet", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+            return
+        }
+
+        for zone in zones {
+            let title = zone.name.isEmpty ? "Untitled Zone" : zone.name
+            let zoneItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            let isOpen = RegionShareController.shared.isZoneOpen(zone.id)
+            zoneItem.state = isOpen ? .on : .off
+
+            let submenu = NSMenu()
+            let toggle = NSMenuItem(
+                title: isOpen ? "Hide Window" : "Show Window",
+                action: #selector(toggleScreenZone(_:)),
+                keyEquivalent: ""
+            )
+            toggle.target = self
+            toggle.representedObject = zone.id
+            submenu.addItem(toggle)
+
+            let reselect = NSMenuItem(title: "Reselect Area…", action: #selector(reselectScreenZone(_:)), keyEquivalent: "")
+            reselect.target = self
+            reselect.representedObject = zone.id
+            submenu.addItem(reselect)
+
+            let rename = NSMenuItem(title: "Rename…", action: #selector(renameScreenZone(_:)), keyEquivalent: "")
+            rename.target = self
+            rename.representedObject = zone.id
+            submenu.addItem(rename)
+
+            submenu.addItem(NSMenuItem.separator())
+
+            let delete = NSMenuItem(title: "Delete", action: #selector(deleteScreenZone(_:)), keyEquivalent: "")
+            delete.target = self
+            delete.representedObject = zone.id
+            submenu.addItem(delete)
+
+            zoneItem.submenu = submenu
+            menu.addItem(zoneItem)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        let showAll = NSMenuItem(title: "Show All Zones", action: #selector(showAllScreenZones), keyEquivalent: "")
+        showAll.target = self
+        menu.addItem(showAll)
+        let hideAll = NSMenuItem(title: "Hide All Zones", action: #selector(hideAllScreenZones), keyEquivalent: "")
+        hideAll.target = self
+        menu.addItem(hideAll)
     }
 
     func refreshPermissionState() {
@@ -371,15 +456,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func showRegionShare() {
-        MainActor.assumeIsolated {
-            RegionShareController.shared.showRegionShare()
-        }
+        RegionShareController.shared.showRegionShare()
     }
 
     @objc private func showVirtualDisplayShare() {
-        MainActor.assumeIsolated {
-            RegionShareController.shared.showVirtualDisplayShare()
-        }
+        RegionShareController.shared.showVirtualDisplayShare()
     }
 
     @objc private func connectVirtualScreen() {
@@ -397,15 +478,67 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func enableVirtualCameraShare() {
-        MainActor.assumeIsolated {
-            RegionShareController.shared.enableVirtualCameraShare()
-        }
+        RegionShareController.shared.enableVirtualCameraShare()
     }
 
     @objc private func selectNewRegion() {
-        MainActor.assumeIsolated {
-            RegionShareController.shared.selectNewRegion()
+        RegionShareController.shared.selectNewRegion()
+    }
+
+    @objc private func addScreenZone() {
+        RegionShareController.shared.addZone()
+    }
+
+    @objc private func showAllScreenZones() {
+        RegionShareController.shared.showAllZones()
+    }
+
+    @objc private func hideAllScreenZones() {
+        RegionShareController.shared.hideAllZones()
+    }
+
+    @objc private func toggleScreenZone(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        if RegionShareController.shared.isZoneOpen(id) {
+            RegionShareController.shared.hideZone(id)
+        } else {
+            RegionShareController.shared.showZone(id)
         }
+    }
+
+    @objc private func reselectScreenZone(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        RegionShareController.shared.reselectZoneArea(id)
+    }
+
+    @objc private func renameScreenZone(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        let current = RegionShareManager.shared.zone(id: id)?.name ?? ""
+        guard let newName = promptForZoneName(current: current) else { return }
+        RegionShareController.shared.renameZone(id, to: newName)
+    }
+
+    @objc private func deleteScreenZone(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID else { return }
+        RegionShareController.shared.removeZone(id)
+    }
+
+    private func promptForZoneName(current: String) -> String? {
+        let alert = NSAlert()
+        alert.messageText = "Rename Zone"
+        alert.informativeText = "This name appears as the window title you pick when sharing."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.stringValue = current
+        field.placeholderString = "Zone name"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        let trimmed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     @objc private func showRegionShareHelp() {
@@ -421,6 +554,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.runModal()
+    }
+
+    @objc private func checkForUpdates() {
+        UpdateManager.shared.checkForUpdates()
     }
 
     @objc private func showAbout() {

@@ -1,6 +1,7 @@
 import Foundation
 @testable import WindowSnap
 import XCTest
+import WindowSnapExpansion
 
 final class SnippetPickerFilterModelTests: XCTestCase {
     private func makeSnippet(

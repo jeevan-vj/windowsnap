@@ -1,5 +1,6 @@
 import Foundation
 import Carbon
+import WindowSnapCore
 
 struct ShortcutBinding {
     let keyCode: UInt32

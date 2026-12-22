@@ -1,4 +1,5 @@
 import Foundation
+import WindowSnapExpansion
 
 /// Manages storage and operations for text expansion snippets
 final class TextExpanderManager {

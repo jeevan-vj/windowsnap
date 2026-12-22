@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapExpansion
 
 private final class SnippetPickerContentView: NSView {
     override func viewDidChangeEffectiveAppearance() {

@@ -1,4 +1,6 @@
 import Foundation
+import WindowSnapClipboard
+import WindowSnapCore
 
 class PreferencesManager: AccessibilityOnboardingStoring {
     static let shared = PreferencesManager()

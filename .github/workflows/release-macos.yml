@@ -8,8 +8,8 @@
 #   ASC_KEY_P8                Full contents of the App Store Connect .p8 private key
 #
 # Register the maintainer's SSH signing key on GitHub before pushing a signed tag.
-# Optional: SPARKLE_PRIVATE_KEY signs the ZIP for the appcast. HOMEBREW_TAP_TOKEN
-# updates Casks/windowsnap.rb in the initialized jeevan-vj/homebrew-tap repository.
+# Optional: configure the SPARKLE_PUBLIC_KEY variable and SPARKLE_PRIVATE_KEY secret together.
+# HOMEBREW_TAP_TOKEN updates Casks/windowsnap.rb in the initialized jeevan-vj/homebrew-tap repository.
 
 name: Release macOS
 run-name: WindowSnap ${{ inputs.tag || github.ref_name }}${{ inputs.dry_run && ' (dry run)' || '' }}
@@ -126,6 +126,7 @@ jobs:
       PUBLISH: ${{ needs.validate.outputs.publish }}
       TAG_OBJECT: ${{ needs.validate.outputs.object }}
       NOTARY_PROFILE: windowsnap-ci
+      SPARKLE_PUBLIC_KEY: ${{ vars.SPARKLE_PUBLIC_KEY }}
       CODESIGN_ID: 'Developer ID Application: Jeevan Wijerathna (88282K637B)'
     outputs:
       draft: ${{ steps.draft.outputs.id }}
@@ -153,6 +154,16 @@ jobs:
             exit 1
           }
 
+      - name: Validate optional Sparkle configuration before building
+        id: sparkle
+        env:
+          HAS_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          source WindowSnap/scripts/sparkle.sh
+          mode="$(sparkle_release_mode "$SPARKLE_PUBLIC_KEY" "$HAS_PRIVATE_KEY")"
+          echo "enabled=$mode" >> "$GITHUB_OUTPUT"
+
       - name: Import the certificate into a temporary keychain
         uses: apple-actions/import-codesign-certs@63fff01cd422d4b7b855d40ca1e9d34d2de9427d # v3
         with:
@@ -178,6 +189,7 @@ jobs:
       - name: Build, notarize, staple and verify both universal packages
         working-directory: WindowSnap
         env:
+          WINDOWSNAP_SPARKLE: ${{ steps.sparkle.outputs.enabled }}
           GH_TOKEN: ${{ needs.validate.outputs.publish == 'true' && github.token || '' }}
         run: |
           set -euo pipefail
@@ -215,58 +227,37 @@ jobs:
           EOF
           ruby -c windowsnap.rb
 
-      - name: Sign and verify the Sparkle update archive when configured
-        working-directory: WindowSnap/dist/production
-        env:
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+      - name: Verify the pinned Sparkle signing tool
+        if: steps.sparkle.outputs.enabled == '1'
         run: |
           set -euo pipefail
-          if [[ -z "$SPARKLE_PRIVATE_KEY" ]]; then
-            echo 'No Sparkle key configured. Skipping appcast generation.'
-            exit 0
-          fi
-          umask 077
-          tools="$(mktemp -d)"
-          trap 'rm -rf "$tools"' EXIT
-          printf '%s\n' "$SPARKLE_PRIVATE_KEY" > "$tools/key"
-          unset SPARKLE_PRIVATE_KEY
+          tools="$RUNNER_TEMP/sparkle"
+          mkdir -p "$tools"
           curl -fsSL https://github.com/sparkle-project/Sparkle/releases/download/2.11.0/Sparkle-2.11.0.tar.xz -o "$tools/sparkle.tar.xz"
           printf '%s  %s\n' 34940e60a4f8a0b1c3bcbb8a6ecc15a0708b55d0b667e9a3bfc732df354bb89e "$tools/sparkle.tar.xz" | shasum -a 256 -c -
           tar -xf "$tools/sparkle.tar.xz" -C "$tools" ./bin/sign_update
-          version="${TAG#v}"
-          zip="WindowSnap-$version-macOS-notarized.zip"
-          build="$(plutil -extract CFBundleVersion raw WindowSnap.app/Contents/Info.plist)"
-          [[ "$build" =~ ^[0-9]+$ ]]
-          signed="$("$tools/bin/sign_update" --ed-key-file "$tools/key" "$zip")"
-          signature="$(awk -F'"' '/sparkle:edSignature=/ {print $2}' <<< "$signed")"
-          [[ -n "$signature" ]]
-          "$tools/bin/sign_update" --ed-key-file "$tools/key" --verify "$zip" "$signature"
-          cat > appcast.xml <<EOF
-          <?xml version="1.0" encoding="utf-8"?>
-          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
-            <channel>
-              <title>WindowSnap</title>
-              <item>
-                <title>WindowSnap $version</title>
-                <sparkle:version>$build</sparkle:version>
-                <sparkle:shortVersionString>$version</sparkle:shortVersionString>
-                <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
-                <enclosure url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$zip"
-                  length="$(stat -f %z "$zip")" type="application/octet-stream" sparkle:edSignature="$signature"/>
-              </item>
-            </channel>
-          </rss>
-          EOF
-          xmllint --noout appcast.xml
+
+      - name: Sign and verify the Sparkle update archive
+        if: steps.sparkle.outputs.enabled == '1'
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: WindowSnap/scripts/generate-appcast.sh "$RUNNER_TEMP/sparkle/bin/sign_update"
 
       - name: Record the exact release inventory
         id: inventory
+        env:
+          WINDOWSNAP_SPARKLE: ${{ steps.sparkle.outputs.enabled }}
         working-directory: WindowSnap/dist/production
         run: |
           set -euo pipefail
           base="WindowSnap-${TAG#v}-macOS-notarized"
           assets=("$base.dmg" "$base.zip" "$base.dmg.sha256" "$base.zip.sha256" windowsnap.rb)
-          if [[ -f appcast.xml ]]; then assets+=(appcast.xml); fi
+          if [[ "$WINDOWSNAP_SPARKLE" == 1 ]]; then
+            [[ -s appcast.xml ]]
+            assets+=(appcast.xml)
+          else
+            [[ ! -e appcast.xml ]]
+          fi
           shasum -a 256 "${assets[@]}" > SHA256SUMS
           echo "sha256=$(shasum -a 256 SHA256SUMS | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 

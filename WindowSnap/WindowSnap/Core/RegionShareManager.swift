@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import WindowSnapCapture
 
 enum RegionShareState {
     case idle
@@ -7,21 +8,29 @@ enum RegionShareState {
     case streaming
 }
 
-class RegionShareManager {
+@MainActor
+final class RegionShareManager {
     static let shared = RegionShareManager()
     
-    private let userDefaults = UserDefaults.standard
+    private let userDefaults: UserDefaults
     private let storageKey = "WindowSnap_RegionShareSingleRegion"
+    private let zonesStorageKey = "WindowSnap_RegionShareZones"
     
     private(set) var currentRegion: ShareRegion?
     private(set) var state: RegionShareState = .idle
+
+    /// Persistent set of named screen zones, each shown as its own mirror window.
+    private(set) var zones: [ShareRegion] = []
     
     var onStateChanged: ((RegionShareState) -> Void)?
     var onRegionChanged: ((ShareRegion?) -> Void)?
+    var onZonesChanged: (([ShareRegion]) -> Void)?
     
-    private init() {
+    init(userDefaults: UserDefaults = .standard) {
+        self.userDefaults = userDefaults
         loadRegion()
         validateRegionDisplay()
+        loadZones()
     }
     
     private func loadRegion() {
@@ -87,6 +96,80 @@ class RegionShareManager {
         currentRegion = region.withUpdatedMirrorFrame(frame)
         saveRegion()
     }
+
+    // MARK: - Screen Zones
+
+    private func loadZones() {
+        guard let data = userDefaults.data(forKey: zonesStorageKey) else {
+            zones = []
+            return
+        }
+        do {
+            zones = try JSONDecoder().decode([ShareRegion].self, from: data)
+            AppLog.regionShare.info("Loaded \(self.zones.count) screen zone(s)")
+        } catch {
+            AppLog.regionShare.error("Failed to load zones: \(error.localizedDescription, privacy: .public)")
+            zones = []
+        }
+    }
+
+    private func saveZones() {
+        do {
+            let data = try JSONEncoder().encode(zones)
+            userDefaults.set(data, forKey: zonesStorageKey)
+        } catch {
+            AppLog.regionShare.error("Failed to save zones: \(error.localizedDescription, privacy: .public)")
+        }
+        onZonesChanged?(zones)
+    }
+
+    func zone(id: UUID) -> ShareRegion? {
+        zones.first { $0.id == id }
+    }
+
+    func addZone(_ zone: ShareRegion) {
+        zones.append(zone)
+        saveZones()
+        AppLog.regionShare.info("Zone added: \(zone.name, privacy: .public)")
+    }
+
+    func updateZone(_ zone: ShareRegion) {
+        guard let index = zones.firstIndex(where: { $0.id == zone.id }) else { return }
+        zones[index] = zone
+        saveZones()
+    }
+
+    func removeZone(id: UUID) {
+        zones.removeAll { $0.id == id }
+        saveZones()
+        AppLog.regionShare.info("Zone removed")
+    }
+
+    func renameZone(id: UUID, name: String) {
+        guard let index = zones.firstIndex(where: { $0.id == id }) else { return }
+        zones[index].name = name
+        saveZones()
+    }
+
+    func setZoneOpen(id: UUID, isOpen: Bool) {
+        guard let index = zones.firstIndex(where: { $0.id == id }), zones[index].isOpen != isOpen else { return }
+        zones[index].isOpen = isOpen
+        saveZones()
+    }
+
+    /// Clears restore intent even for zones without a connected display or a live window.
+    func markAllZonesClosed() {
+        guard zones.contains(where: { $0.isOpen }) else { return }
+        for index in zones.indices { zones[index].isOpen = false }
+        saveZones()
+    }
+
+    func updateZoneMirrorFrame(id: UUID, frame: CGRect) {
+        guard let index = zones.firstIndex(where: { $0.id == id }) else { return }
+        guard zones[index].lastMirrorWindowFrame != frame else { return }
+        zones[index].lastMirrorWindowFrame = frame
+        saveZones()
+    }
     
     func setState(_ newState: RegionShareState) {
         state = newState
@@ -95,6 +178,10 @@ class RegionShareManager {
     }
     
     func getDisplayBounds(for displayID: CGDirectDisplayID) -> CGRect? {
+        Self.getDisplayBounds(for: displayID)
+    }
+
+    nonisolated static func getDisplayBounds(for displayID: CGDirectDisplayID) -> CGRect? {
         let displayBounds = CGDisplayBounds(displayID)
         guard displayBounds.width > 0 && displayBounds.height > 0 else {
             return nil

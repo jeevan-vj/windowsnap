@@ -1,0 +1,6 @@
+--swift-version 5.9
+--rules braces,duplicateImports,emptyBraces,linebreaks,redundantBreak,redundantGet,semicolons,spaceAroundBraces,spaceAroundBrackets,spaceAroundGenerics,spaceAroundParens,spaceInsideBraces,spaceInsideBrackets,spaceInsideComments,spaceInsideGenerics,spaceInsideParens,void
+
+[Package modules]
+--filter **/Sources/**
+--enable consecutiveBlankLines,linebreakAtEndOfFile,trailingSpace

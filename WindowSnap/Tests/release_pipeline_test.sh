@@ -128,6 +128,45 @@ assert_contains "$WORKFLOW" 'REQUESTED_TAG:[[:space:]]*\$\{\{[[:space:]]*github\
 assert_contains "$WORKFLOW" 'TRIGGER_REF:[[:space:]]*\$\{\{[[:space:]]*github\.ref[[:space:]]*\}\}' "push ref enters the shell only through an environment variable"
 assert_contains "$WORKFLOW" '\^v\[0-9\]\+\\\.\[0-9\]\+\\\.\[0-9\]\+\$' "workflow strictly validates release tags as vX.Y.Z"
 
+source "$SCRIPTS_DIR/sparkle.sh"
+fixture_key="$(printf '%043d=' 0)"
+if [[ "$(sparkle_release_mode '' false)" == 0 && "$(sparkle_release_mode "$fixture_key" true)" == 1 ]]; then
+  pass "Sparkle is opt-in with both configuration values"
+else
+  fail "Sparkle is opt-in with both configuration values"
+fi
+if sparkle_release_mode '' true 2>/dev/null || sparkle_release_mode "$fixture_key" false 2>/dev/null ||
+   sparkle_release_mode malformed true 2>/dev/null || sparkle_release_mode "${fixture_key%0=}B=" true 2>/dev/null; then
+  fail "Sparkle rejects missing counterparts and malformed public keys"
+else
+  pass "Sparkle rejects missing counterparts and malformed public keys"
+fi
+if WINDOWSNAP_SPARKLE=1 WINDOWSNAP_APP_STORE=0 sparkle_enabled &&
+   ! WINDOWSNAP_SPARKLE=1 WINDOWSNAP_APP_STORE=1 sparkle_enabled &&
+   ! WINDOWSNAP_SPARKLE=0 WINDOWSNAP_APP_STORE=0 sparkle_enabled; then
+  pass "Sparkle packaging excludes default and App Store builds"
+else
+  fail "Sparkle packaging excludes default and App Store builds"
+fi
+if output="$(WINDOWSNAP_SPARKLE=1 WINDOWSNAP_APP_STORE=0 SPARKLE_PUBLIC_KEY=invalid ALLOW_ADHOC=1 \
+    "$SCRIPTS_DIR/build-universal-bundle.sh" 2>&1)"; then
+  fail "Sparkle bundle rejects malformed configuration before signing"
+elif [[ "$output" == *'requires a base64'* ]]; then
+  pass "Sparkle bundle rejects malformed configuration before signing"
+else
+  fail "Sparkle bundle rejects malformed configuration before signing"
+fi
+assert_contains "$WORKFLOW" 'vars.SPARKLE_PUBLIC_KEY' "workflow reads the public key from a repository variable"
+assert_contains "$WORKFLOW" 'secrets.SPARKLE_PRIVATE_KEY != ' "configuration preflight receives only private key presence"
+assert_contains "$WORKFLOW" 'WINDOWSNAP_SPARKLE:.*steps.sparkle.outputs.enabled' "workflow passes the validated mode to the release"
+assert_contains "$WORKFLOW" 'generate-appcast.sh' "workflow signs the verified ZIP with the pinned tool"
+assert_contains "$WORKFLOW" '\[\[ -s appcast.xml \]\]' "configured releases require an appcast in the verified inventory"
+assert_contains "$SCRIPTS_DIR/generate-appcast.sh" 'verify-sparkle-signature.swift' "archive verification uses the embedded public key"
+assert_contains "$SCRIPTS_DIR/verify-release.sh" 'verify_sparkle "\$candidate"' "app, ZIP and DMG all undergo Sparkle checks"
+assert_contains "$SCRIPTS_DIR/sign-nested-components.sh" 'preserve-metadata=entitlements' "Sparkle downloader keeps its entitlements"
+assert_not_contains "$SCRIPTS_DIR/sign-nested-components.sh" '--deep' "nested components use explicit signing"
+assert_not_contains "$ROOT_DIR/WindowSnap/App/Info.plist" 'SUFeedURL|SUPublicEDKey' "the source plist has no updater configuration"
+
 workflow_mutant="$(mktemp)"
 cp "$WORKFLOW" "$workflow_mutant"
 sed 's/tag="\$REQUESTED_TAG"/tag="${{ github.event.inputs.tag }}"/' "$WORKFLOW" > "$workflow_mutant"

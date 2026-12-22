@@ -53,7 +53,8 @@ build_architecture arm64 "$ARM64_BINARY"
 build_architecture x86_64 "$X86_64_BINARY"
 lipo -create "$ARM64_BINARY" "$X86_64_BINARY" -output "$UNIVERSAL_BINARY"
 chmod +x "$UNIVERSAL_BINARY"
-lipo "$UNIVERSAL_BINARY" -verify_arch arm64 x86_64
+lipo "$UNIVERSAL_BINARY" -verify_arch arm64
+lipo "$UNIVERSAL_BINARY" -verify_arch x86_64
 
 cp "$SOURCE_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $EXTENSION_ID" "$CONTENTS_DIR/Info.plist" 2>/dev/null || true

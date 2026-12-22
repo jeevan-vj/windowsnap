@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import WindowSnapCapture
 
 @MainActor
 protocol RegionSelectionDelegate: AnyObject {
@@ -46,7 +47,6 @@ final class RegionSelectionOverlayWindow: NSWindow {
         
         setupWindow(frame: windowFrame)
         setupSelectionView()
-        setupKeyHandling()
     }
     
     private static func appKitFrame(from cgBounds: CGRect) -> CGRect {
@@ -90,7 +90,8 @@ final class RegionSelectionOverlayWindow: NSWindow {
         selectionView = view
     }
     
-    private func setupKeyHandling() {
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             switch event.keyCode {
@@ -98,11 +99,9 @@ final class RegionSelectionOverlayWindow: NSWindow {
                 self.handleCancel()
                 return nil
             case 36, 76: // Return and keypad Enter
-                guard self.isKeyWindow else { return event }
                 self.selectionView?.confirmSelection()
                 return nil
             case 123, 124, 125, 126: // Arrow keys
-                guard self.isKeyWindow else { return event }
                 self.selectionView?.handleArrowKey(event)
                 return nil
             default:
@@ -110,12 +109,23 @@ final class RegionSelectionOverlayWindow: NSWindow {
             }
         }
     }
-    
+
     private func removeKeyMonitor() {
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
         }
+    }
+
+    // Only the key overlay listens for keys, so multi-display selection installs a single monitor.
+    override func becomeKey() {
+        super.becomeKey()
+        installKeyMonitor()
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        removeKeyMonitor()
     }
     
     private func handleSelectionComplete(_ rect: CGRect) {
@@ -390,19 +400,6 @@ final class RegionSelectionView: NSView {
         selectionStart = nil
     }
     
-    override func keyDown(with event: NSEvent) {
-        switch event.keyCode {
-        case 53:
-            onSelectionCancel?()
-        case 36, 76:
-            _ = confirmSelection()
-        case 123, 124, 125, 126:
-            handleArrowKey(event)
-        default:
-            super.keyDown(with: event)
-        }
-    }
-
     @discardableResult
     func confirmSelection() -> Bool {
         guard selectionRect.width >= 50, selectionRect.height >= 50 else {
