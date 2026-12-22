@@ -110,6 +110,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             store: PreferencesManager.shared
         )
         let controller = AccessibilityOnboardingWindowController(model: model)
+        controller.onAccessGranted = { [weak self] in
+            self?.reconcileAccessibilityState()
+        }
         accessibilityOnboardingWindow = controller
         statusBarController?.onShowAccessibilitySetup = { [weak self] in
             self?.accessibilityOnboardingWindow?.present()
@@ -130,9 +133,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        accessibilityOnboardingWindow?.refreshPermissionStatus()
+        reconcileAccessibilityState()
+    }
+
+    private func reconcileAccessibilityState() {
         accessibilityAvailable = AccessibilityPermissions.hasPermissions()
         TextExpanderRuntimeController.shared.reconcile()
-        accessibilityOnboardingWindow?.refreshPermissionStatus()
         statusBarController?.refreshPermissionState()
     }
     
@@ -433,7 +440,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showAccessibilityReminderIfAllowed() {
-        guard accessibilityOnboardingWindow?.window?.isVisible != true else { return }
+        guard accessibilityOnboardingWindow?.window?.isVisible != true,
+              accessibilityOnboardingWindow?.dragPanel == nil else { return }
 
         let now = Date()
         if let lastAccessibilityReminderDate,

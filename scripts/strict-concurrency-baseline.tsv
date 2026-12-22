@@ -13,7 +13,6 @@ WindowSnap/Core/WindowActionHistory.swift	1
 WindowSnap/Core/WindowManager.swift	7
 WindowSnap/Core/WorkspaceManager.swift	4
 WindowSnap/Models/CustomPosition.swift	1
-WindowSnap/UI/AccessibilityOnboardingWindow.swift	3
 WindowSnap/UI/ClipboardHistory/ClipboardHistoryCellView.swift	1
 WindowSnap/UI/ClipboardHistory/ClipboardHistoryPresenter.swift	5
 WindowSnap/UI/ClipboardHistory/ClipboardHistoryQuickLookBuilder.swift	26

@@ -1,69 +1,26 @@
-# Accessibility onboarding manual verification
+# Test Accessibility setup at launch and from the menu bar
 
-These checks exercise macOS TCC behavior that cannot be simulated reliably by unit tests. Run them with a bundled build of WindowSnap on each supported major macOS version (macOS 13 and later).
+Use `WindowSnap.app` signed with Developer ID on each supported macOS version starting with macOS 13. Start in a fresh test account without Accessibility access for WindowSnap. Throughout setup, confirm WindowSnap never requests Screen Recording or Input Monitoring.
 
-## Preparation
+## Check the welcome window and retry
 
-1. Quit WindowSnap.
-2. Reset the app's Accessibility decision when a clean state is required:
+Before granting access, test both ways to dismiss setup:
 
-   ```sh
-   tccutil reset Accessibility com.windowsnap.app
-   ```
+1. Focus another app and launch WindowSnap. Confirm **Welcome to WindowSnap** appears in front on the current Space before any permission prompt.
+2. Check for **Setup needed**, **Open Accessibility Settings** and **Not Now**. Choose **Not Now**. Confirm the window closes without opening Settings or quitting WindowSnap.
+3. Choose **Set Up Accessibility…** from the WindowSnap menu. In the welcome window, press Return to activate **Open Accessibility Settings**.
+4. Confirm the welcome window hides and System Settings opens directly to **Privacy & Security > Accessibility**. macOS should show no initial Accessibility request dialog.
+5. Check that a helper floats beside Settings with an animated, draggable WindowSnap icon. Cancel the helper and confirm it closes.
+6. Choose **Set Up Accessibility…** again and click **Open Accessibility Settings**. Confirm the helper returns.
 
-3. Remove `HasCompletedAccessibilityOnboarding` from the app's preferences, or test with a fresh macOS user account.
+Repeat on a small screen. Check that the helper stays onscreen and leaves the list and controls accessible. With **Reduce Motion** on, confirm the icon remains draggable without the motion cue.
 
-Do not reset TCC on a machine where preserving the current permission decision is important.
+## Verify that macOS grants access
 
-## Frontmost presentation
+WindowSnap polls macOS for Accessibility access while the helper is visible. Keep Settings in front during these checks:
 
-WindowSnap is a menu-bar app and is not the active app at launch. Onboarding still has to come up in front of whatever is focused.
-
-Run this check with a Developer ID–signed build. Ad-hoc signing changes the code identity and drops existing Accessibility and Screen Recording grants, so it is not a valid result. Capture before and after screenshots.
-
-1. Focus another app (a normal window, and again a fullscreen app) so WindowSnap is not active.
-2. Launch WindowSnap with Accessibility not granted and onboarding incomplete.
-3. Confirm "Welcome to WindowSnap" is the frontmost window on the current Space and is key (Return activates Continue).
-4. Drag it aside, switch to System Settings, and confirm it stays available when you return. It must not hide behind the app that was focused at launch.
-
-Before the fix, the same launch left the window behind the frontmost app.
-
-## Clean-install and grant path
-
-1. Launch WindowSnap with Accessibility not granted.
-2. Confirm the WindowSnap explanation appears before any macOS permission prompt.
-3. Confirm the copy says WindowSnap moves and resizes application windows, works locally, and requires no account.
-4. Confirm the initial state is **Not granted** and **Finish Setup** is disabled.
-5. Confirm neither Screen Recording nor Input Monitoring is requested.
-6. Choose **Enable Accessibility** and confirm this explicit click is what triggers the macOS prompt.
-7. Grant access in System Settings and return to WindowSnap without relaunching it.
-8. Confirm the state changes to **Granted** and **Finish Setup** becomes available.
-9. Focus another app and press ⌘⇧←. Confirm its window snaps to the left half, then use the test confirmation in onboarding.
-10. Finish setup, relaunch WindowSnap, and confirm onboarding does not reappear.
-
-## Deny and retry path
-
-1. Start again from a reset Accessibility decision and incomplete onboarding state.
-2. Choose **Enable Accessibility**, then deny or dismiss the macOS prompt.
-3. Confirm WindowSnap remains running in the menu bar and onboarding continues to show **Not granted**.
-4. Choose **Not Now** and confirm the onboarding closes without quitting or blocking the menu.
-5. Open the menu-bar menu and choose **Accessibility Setup…**.
-6. Confirm onboarding reopens and **Open System Settings** opens Privacy & Security > Accessibility.
-7. Enable WindowSnap in System Settings, return to the app, and confirm the state refreshes to **Granted** without relaunching.
-
-## Existing-user path
-
-1. Grant WindowSnap Accessibility access before launch and clear only the onboarding-completion preference.
-2. Launch WindowSnap.
-3. Confirm onboarding is not presented and snapping shortcuts remain available.
-4. Confirm **Accessibility Setup…** remains available from the menu for status review or troubleshooting.
-
-## Optional-permission isolation
-
-1. With Screen Recording reset, launch WindowSnap and complete or dismiss Accessibility onboarding.
-2. Confirm neither optional permission is requested during launch or Accessibility onboarding.
-3. Invoke Region Share and confirm Screen Recording is requested only from that feature flow.
-4. Enable or use Text Expander and confirm it requests only Accessibility. Input Monitoring is not required because Accessibility grants the event listening and posting used by this feature.
-5. Grant Accessibility, return to WindowSnap, and confirm Text Expander reports that it is ready to enable.
-
-Record the macOS version, architecture, build identifier, and result for each path in the release checklist or pull request.
+1. Drag the WindowSnap icon onto the Accessibility list. If dragging fails, click **+** and select `WindowSnap.app`. If WindowSnap already appears in the list, use its toggle instead of adding it again.
+2. Confirm the drop alone never triggers success. While access is off, the helper should stay open without a green check.
+3. Turn on WindowSnap if needed. macOS may ask you to authenticate after you drop the icon or enable access.
+4. Once macOS grants access, confirm the helper shows a green check and closes automatically. You shouldn’t need to switch apps or click **Finish Setup**.
+5. Confirm the WindowSnap menu no longer shows **Set Up Accessibility…**. Relaunch WindowSnap and confirm neither the welcome window nor the helper appears.

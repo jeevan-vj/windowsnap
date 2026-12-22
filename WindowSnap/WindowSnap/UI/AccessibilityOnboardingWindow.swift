@@ -9,17 +9,24 @@ private final class AppearanceAwareControlBackgroundView: NSView {
 
 final class AccessibilityOnboardingWindowController: NSWindowController, NSWindowDelegate {
     var onDismiss: (() -> Void)?
+    var onAccessGranted: (() -> Void)?
+    private(set) var dragPanel: PermissionDragPanel?
 
     private let model: AccessibilityOnboardingModel
+    private let appURL: URL
+    private var dragTask: Task<Void, Never>?
     private let statusLabel = NSTextField(labelWithString: "")
     private let statusDetailLabel = NSTextField(wrappingLabelWithString: "")
     private let requestButton = NSButton(title: "Continue", target: nil, action: nil)
-    private let settingsButton = NSButton(title: "Open System Settings", target: nil, action: nil)
+    private let settingsButton = NSButton(title: "Open Accessibility Settings", target: nil, action: nil)
     private let finishButton = NSButton(title: "Finish Setup", target: nil, action: nil)
     private let readinessLabel = NSTextField(wrappingLabelWithString: "")
-    private var activationObserver: NSObjectProtocol?
     private var didNotifyDismiss = false
     private var hasRequestedPermission = false
+
+    private var canDragApp: Bool {
+        appURL.isFileURL && appURL.pathExtension.lowercased() == "app"
+    }
 
     /// Floating, so onboarding sits above normal windows of the frontmost app.
     static let presentationLevel: NSWindow.Level = .floating
@@ -30,8 +37,9 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
         .fullScreenAuxiliary
     ]
 
-    init(model: AccessibilityOnboardingModel) {
+    init(model: AccessibilityOnboardingModel, appURL: URL = Bundle.main.bundleURL) {
         self.model = model
+        self.appURL = appURL
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 520, height: 350),
             styleMask: [.titled, .closable],
@@ -41,7 +49,6 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
         super.init(window: window)
         configureWindow()
         buildContent()
-        observeApplicationActivation()
         render()
     }
 
@@ -50,20 +57,22 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
     }
 
     deinit {
-        if let activationObserver {
-            NotificationCenter.default.removeObserver(activationObserver)
-        }
+        dragTask?.cancel()
     }
 
     @discardableResult
     func presentIfNeeded() -> Bool {
-        model.refreshPermissionStatus()
+        refreshPermissionStatus()
         guard model.shouldPresentOnLaunch else { return false }
         present()
         return true
     }
 
     func present() {
+        if dragPanel != nil {
+            openSettings()
+            return
+        }
         didNotifyDismiss = false
         model.refreshPermissionStatus()
         render()
@@ -91,8 +100,17 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
     }
 
     func refreshPermissionStatus() {
+        let previous = model.status
         model.refreshPermissionStatus()
+        guard previous != model.status else { return }
         render()
+        guard let panel = dragPanel else { return }
+        if model.canFinish {
+            confirmGrant(in: panel)
+        } else if previous == .granted {
+            // The confirmation no longer supports dragging. Resume with a fresh guide.
+            showDragPanel()
+        }
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -172,8 +190,9 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
         settingsButton.target = self
         settingsButton.action = #selector(openSettings)
         settingsButton.bezelStyle = .rounded
+        settingsButton.keyEquivalent = "\r"
 
-        readinessLabel.stringValue = "WindowSnap is ready. Focus another app and press ⌘⇧← to move its window to the left half."
+        readinessLabel.stringValue = "Choose a snapping command from the WindowSnap menu to try it."
         readinessLabel.font = .systemFont(ofSize: 13)
         readinessLabel.textColor = .secondaryLabelColor
         root.addArrangedSubview(readinessLabel)
@@ -209,22 +228,14 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
         return view
     }
 
-    private func observeApplicationActivation() {
-        activationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.refreshPermissionStatus()
-        }
-    }
-
     private func render() {
         switch model.status {
         case .notGranted:
             statusLabel.stringValue = "Setup needed"
             statusLabel.textColor = .secondaryLabelColor
-            statusDetailLabel.stringValue = "Continue when you're ready. macOS will ask you to allow WindowSnap in Privacy & Security."
+            statusDetailLabel.stringValue = canDragApp
+                ? "Open Settings, then drag the WindowSnap icon into the Accessibility list or turn it on if it’s already there."
+                : "Allow WindowSnap in System Settings under Privacy & Security > Accessibility."
         case .granted:
             statusLabel.stringValue = "Granted"
             statusLabel.textColor = .systemGreen
@@ -236,8 +247,9 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
         }
 
         let granted = model.canFinish
-        requestButton.isHidden = granted || hasRequestedPermission
-        settingsButton.isHidden = granted || !hasRequestedPermission
+        let needsSystemPrompt = !canDragApp && !hasRequestedPermission
+        requestButton.isHidden = granted || !needsSystemPrompt
+        settingsButton.isHidden = granted || needsSystemPrompt
         finishButton.isEnabled = granted
         finishButton.isHidden = !granted
         readinessLabel.isHidden = !granted
@@ -249,8 +261,120 @@ final class AccessibilityOnboardingWindowController: NSWindowController, NSWindo
         render()
     }
 
-    @objc private func openSettings() {
+    /// Only offer a file drag for an app bundle. SwiftPM executables use the native prompt.
+    @objc func openSettings() {
+        refreshPermissionStatus()
+        guard !model.canFinish else { return }
         model.openSystemSettings()
+        guard canDragApp else { return }
+        if let dragPanel {
+            dragPanel.orderFrontRegardless()
+            return
+        }
+        showDragPanel()
+    }
+
+    private func showDragPanel() {
+        dragTask?.cancel()
+        let fallbackScreen = dragPanel?.screen ?? window?.screen ?? NSScreen.main
+        dragPanel?.orderOut(nil)
+        didNotifyDismiss = false
+        let panel = PermissionDragPanel(appURL: appURL) { [weak self] in
+            self?.cancelDragSetup()
+        }
+        dragPanel = panel
+        window?.orderOut(nil)
+        if let fallbackScreen {
+            panel.position(near: nil, in: fallbackScreen.visibleFrame)
+        }
+        panel.orderFrontRegardless()
+        dragTask = Task { [weak self, weak panel] in
+            // Stop positioning once Settings appears so the guide stays where someone moves it.
+            var positioningAttempts = 8
+            while !Task.isCancelled, let panel, self?.dragPanel === panel {
+                guard panel.isVisible else {
+                    self?.cancelDragSetup()
+                    return
+                }
+                if positioningAttempts > 0 {
+                    positioningAttempts = Self.positionBesideSettings(panel) ? 0 : positioningAttempts - 1
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(500))
+                } catch { return }
+                guard !Task.isCancelled, self?.dragPanel === panel else { return }
+                self?.refreshPermissionStatus()
+            }
+        }
+    }
+
+    private static func positionBesideSettings(_ panel: PermissionDragPanel) -> Bool {
+        guard let frame = settingsFrame() else { return false }
+        let center = NSPoint(x: frame.midX, y: frame.midY)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) else { return false }
+        panel.position(near: frame, in: screen.visibleFrame)
+        return true
+    }
+
+    /// Read only window bounds. Accessibility access is not available during setup.
+    private static func settingsFrame() -> NSRect? {
+        let settings = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.apple.systempreferences"
+        )
+        guard let pid = settings.first?.processIdentifier else { return nil }
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+
+        for info in windows {
+            guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  info[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  !rect.isEmpty else { continue }
+            return CoordinateConverter.appKitRect(
+                fromAXRect: rect,
+                primaryScreenHeight: CoordinateConverter.primaryScreenHeight
+            )
+        }
+        return nil
+    }
+
+    /// A completed drag is not proof of authorization. Only the permission provider can confirm it.
+    private func confirmGrant(in panel: PermissionDragPanel) {
+        dragTask?.cancel()
+        panel.showGranted()
+        dragTask = Task { [weak self, weak panel] in
+            do {
+                try await Task.sleep(for: .milliseconds(900))
+            } catch { return }
+            guard let panel, self?.grantIsCurrent(in: panel) == true else { return }
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                await NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.2
+                    panel.animator().alphaValue = 0
+                }
+                guard self?.grantIsCurrent(in: panel) == true else { return }
+            }
+            self?.cancelDragSetup()
+        }
+        onAccessGranted?()
+    }
+
+    private func grantIsCurrent(in panel: PermissionDragPanel) -> Bool {
+        guard !Task.isCancelled, dragPanel === panel else { return false }
+        refreshPermissionStatus()
+        return model.canFinish && dragPanel === panel
+    }
+
+    func cancelDragSetup() {
+        guard let panel = dragPanel else { return }
+        dragTask?.cancel()
+        dragTask = nil
+        panel.orderOut(nil)
+        dragPanel = nil
+        notifyDismissed()
     }
 
     @objc private func finishSetup() {
